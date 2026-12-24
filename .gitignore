@@ -1,0 +1,14 @@
+/target*/
+/qa/*
+!/qa/.gitkeep
+*.exe
+*.dll
+*.pdb
+*.mp4
+*.vfs.json
+*.vfs.tmp
+*.log
+.env
+.env.*
+.vscode/
+.idea/

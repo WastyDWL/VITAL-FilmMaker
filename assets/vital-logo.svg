@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 256"><g><defs><linearGradient id="bg" x2="1" y2="1"><stop stop-color="#24354a"/><stop offset="1" stop-color="#101722"/></linearGradient><linearGradient id="v" x2="1" y2="1"><stop stop-color="#91ffe6"/><stop offset="1" stop-color="#2aa9c9"/></linearGradient></defs>
+<rect x="7" y="7" width="242" height="242" rx="54" fill="url(#bg)" stroke="#486078" stroke-width="2"/>
+<path d="M37 67H85L128 148L171 67H219L144 208H112Z" fill="url(#v)"/>
+<path d="M37 67H85L128 148L112 208Z" fill="#54b2db"/>
+<path d="M85 67H111L158 67L128 116Z" fill="#14202d"/>
+<path d="M112 85L145 104L112 123Z" fill="#f3f8ff"/>
+<g fill="#e1fff9"><rect x="53" y="79" width="11" height="11" rx="2"/><rect x="66" y="103" width="11" height="11" rx="2"/><rect x="79" y="127" width="11" height="11" rx="2"/></g>
+<path d="M29 51V36H44M212 36H227V51M29 205V220H44M212 220H227V205" fill="none" stroke="#7ee7d9" stroke-opacity=".46" stroke-width="3" stroke-linecap="round"/>
+</g><g font-family="Segoe UI, sans-serif"><text x="280" y="110" font-size="80" font-weight="700" fill="#f3f8ff">VITAL</text><text x="280" y="185" font-size="64" font-weight="300" fill="#91ffe6">FILMMAKER</text><text x="280" y="236" font-size="23" letter-spacing="2" fill="#9caec2">CINEMATIC WORKSPACE / XENUS</text></g></svg>
