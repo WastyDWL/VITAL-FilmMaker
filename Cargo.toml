@@ -1,6 +1,6 @@
 [package]
 name = "vital-filmmaker"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 description = "Native Rust cinema studio for installed Boiling Point: Road to Hell"
 

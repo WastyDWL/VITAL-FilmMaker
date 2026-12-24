@@ -356,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed Steam Xenus"]
+    #[ignore = "requires installed Xenus"]
     fn original_rain_assets_and_geometry() {
         let g = crate::asset::GameRoot::detect().unwrap();
         let r = Rain::load(&g.0).unwrap();

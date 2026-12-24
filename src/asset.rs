@@ -7,63 +7,49 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const STEAM_APPID: u32 = 2000760;
-pub const DEFAULT_GAME: &str = r"C:\Program Files (x86)\Steam\steamapps\common\Boiling Point Road to Hell\gamedata\BoilingPoint";
 #[derive(Clone, Debug)]
 pub struct GameRoot(pub PathBuf);
 impl GameRoot {
     pub fn validate(p: impl AsRef<Path>) -> io::Result<Self> {
         let p = fs::canonicalize(p)?;
-        for name in [
-            "Xenus.exe",
-            "vital.dll",
-            "verender2.dll",
-            "map/WORLD.MAP",
-            "mapdata/list.ini",
-            "resource.qrc",
-        ] {
-            if !p.join(name).is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Отсутствует {name}"),
-                ));
-            }
-        }
-        let installed = p.ancestors().any(|a| {
-            let m = a.join("appmanifest_2000760.acf");
-            m.is_file() && fs::read_to_string(m).is_ok_and(|s| s.contains("2000760"))
+        let found = fs::read_dir(&p)?.filter_map(Result::ok).any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("xenus.exe"))
+                && entry.path().is_file()
         });
-        if !installed {
+        if !found {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "Не найдена установка Steam App 2000760",
+                "В выбранной папке нет XENUS.EXE",
             ));
         }
         Ok(Self(p))
     }
     pub fn detect() -> io::Result<Self> {
-        let mut candidates = vec![PathBuf::from(DEFAULT_GAME)];
-        if let Ok(p) = std::env::var("VITAL_FILMMAKER_GAME") {
-            candidates.insert(0, p.into())
+        let mut candidates = Vec::new();
+        if let Some(p) = std::env::var_os("VITAL_FILMMAKER_GAME") {
+            candidates.push(PathBuf::from(p));
         }
-        // Steam manifest installation directory, no registry mutation.
-        for drive in ['C', 'D', 'E', 'F', 'G'] {
-            for rel in [
-                "steam",
-                "SteamLibrary",
-                "Games/Steam",
-                "Program Files (x86)/Steam",
-            ] {
-                let root = PathBuf::from(format!("{drive}:/{rel}/steamapps"));
-                let manifest = root.join(format!("appmanifest_{STEAM_APPID}.acf"));
-                if let Ok(s) = fs::read_to_string(manifest) {
-                    if let Some(line) = s.lines().find(|l| l.contains("\"installdir\"")) {
-                        if let Some(name) = line.split('"').nth(3) {
-                            candidates
-                                .push(root.join("common").join(name).join("gamedata/BoilingPoint"));
-                        }
-                    }
+        if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+            let config = PathBuf::from(p).join("VitalFilmmaker/settings.json");
+            if let Ok(bytes) = fs::read(config) {
+                #[derive(Deserialize)]
+                struct SavedGame {
+                    game_root: PathBuf,
                 }
+                if let Ok(saved) = serde_json::from_slice::<SavedGame>(&bytes) {
+                    candidates.push(saved.game_root);
+                }
+            }
+        }
+        if let Ok(p) = std::env::current_dir() {
+            candidates.push(p);
+        }
+        if let Ok(p) = std::env::current_exe() {
+            if let Some(parent) = p.parent() {
+                candidates.push(parent.to_path_buf());
             }
         }
         for p in candidates {
@@ -73,7 +59,7 @@ impl GameRoot {
         }
         Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "Steam Xenus не найден. Укажите VITAL_FILMMAKER_GAME или путь аргументом.",
+            "XENUS.EXE не найден. Укажите папку игры или VITAL_FILMMAKER_GAME.",
         ))
     }
 }
@@ -736,6 +722,41 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_root_requires_only_xenus_exe_in_any_directory() {
+        let folder = std::env::temp_dir().join(format!(
+            "vital-game-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&folder).unwrap();
+        let missing = GameRoot::validate(&folder).is_err();
+        let exe = folder.join("XENUS.EXE");
+        fs::create_dir(&exe).unwrap();
+        let directory_rejected = GameRoot::validate(&folder).is_err();
+        fs::remove_dir(&exe).unwrap();
+        fs::write(&exe, []).unwrap();
+        fs::remove_file(&exe).unwrap();
+        for name in ["XENUS.EXE", "Xenus.exe", "xenus.exe"] {
+            let exe = folder.join(name);
+            fs::write(&exe, []).unwrap();
+            assert!(
+                GameRoot::validate(&folder).is_ok(),
+                "{name} alone must identify a game directory"
+            );
+            fs::remove_file(&exe).unwrap();
+        }
+        let wrong = folder.join("SENUS.exe");
+        fs::write(&wrong, []).unwrap();
+        assert!(GameRoot::validate(&folder).is_err());
+        fs::remove_file(&wrong).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        assert!(missing && directory_rejected);
+    }
+
     #[test]
     fn bad_header() {
         assert!(rf2_info(&[0; 2], 2).is_err());

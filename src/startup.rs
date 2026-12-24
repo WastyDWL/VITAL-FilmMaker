@@ -65,7 +65,7 @@ unsafe fn choose_folder() -> windows::core::Result<Option<PathBuf>> {
                 | FOS_NOCHANGEDIR,
         )?;
         dialog.SetTitle(PCWSTR(
-            w("Vital Filmmaker — выберите папку с Xenus.exe").as_ptr(),
+            w("Vital Filmmaker — выберите папку с XENUS.EXE").as_ptr(),
         ))?;
         dialog.SetOkButtonLabel(PCWSTR(w("Выбрать папку игры").as_ptr()))?;
         match dialog.Show(None) {
@@ -114,7 +114,9 @@ pub fn resolve(force: bool) -> Option<GameRoot> {
                 return Some(g);
             }
             Err(e) => unsafe {
-                message(&format!("Выберите папку установленной игры, содержащую Xenus.exe и игровые ресурсы.\n\n{e}\n\nОбычно это ...\\gamedata\\BoilingPoint."))
+                message(&format!(
+                    "Выберите папку, содержащую XENUS.EXE (регистр не важен).\n\n{e}"
+                ))
             },
         }
     }

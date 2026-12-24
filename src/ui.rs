@@ -5621,7 +5621,7 @@ pub fn run(game: std::io::Result<GameRoot>) {
         let hwnd = CreateWindowExW(
             0,
             w("VitalStandalone").as_ptr(),
-            w("Vital Filmmaker 0.7.5 | Cinematic Workspace").as_ptr(),
+            w("Vital Filmmaker 0.7.6 | Cinematic Workspace").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -6070,7 +6070,7 @@ mod brand_ui_qa {
             a.tree_open = [true; 4];
             a.sync_tree();
             a.sidebar_layout();
-            a.status = "Контрольный интерфейс • Native Rust / GPU • 0.7.5".into();
+            a.status = "Контрольный интерфейс • Native Rust / GPU • 0.7.6".into();
             let dc = CreateCompatibleDC(null_mut());
             assert!(!dc.is_null());
             let mut info: BITMAPINFO = zeroed();
