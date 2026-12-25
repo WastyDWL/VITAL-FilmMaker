@@ -191,6 +191,27 @@ fn mat(q: [f64; 4], p: [f64; 3]) -> M {
 fn mul(a: M, b: M) -> M {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| a[i][k] * b[k][j]).sum()))
 }
+// Native model matrices use row vectors. For an authored rigid attachment,
+// preserve the prop-to-hand transform, including the original prop animation.
+fn inverse_rigid(m: M) -> M {
+    let mut inv = [[0.; 4]; 4];
+    for i in 0..3 {
+        for j in 0..3 {
+            inv[i][j] = m[j][i];
+        }
+    }
+    inv[3][3] = 1.;
+    for j in 0..3 {
+        inv[3][j] = -(0..3).map(|i| m[3][i] * inv[i][j]).sum::<f64>();
+    }
+    inv
+}
+fn attached_prop(original_prop: M, original_hand: M, edited_hand: M) -> M {
+    mul(
+        mul(original_prop, inverse_rigid(original_hand)),
+        edited_hand,
+    )
+}
 struct Bone {
     name: String,
     parent: Option<usize>,
@@ -725,6 +746,38 @@ impl PoseTape {
                 );
             }
         }
+        // The SDK doctor model has an independently animated folder root
+        // ("papka"), originally held in Bip01 L Hand. When a hand/body pose
+        // changes, preserve its original animated relative transformation.
+        // Do not override an explicitly edited prop or authored constraint.
+        if !rest
+            && (edits.iter().any(|e| *e != BoneEdit::default())
+                || !look_at.is_empty()
+                || !ik.is_empty())
+        {
+            let prop = self
+                .0
+                .bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case("papka") && b.parent.is_none());
+            let hand = self
+                .0
+                .bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case("Bip01 L Hand"));
+            if let (Some(prop), Some(hand)) = (prop, hand) {
+                let authored = edits.get(prop).is_some_and(|e| *e != BoneEdit::default())
+                    || look_at.iter().any(|c| c.bone == prop)
+                    || ik.iter().any(|c| [c.root, c.middle, c.end].contains(&prop));
+                if !authored && !self.0.bones.iter().any(|b| b.parent == Some(prop)) {
+                    let original = self.0.sampled_pose(sample, false, &[])?;
+                    // Only the known held prop, not an arbitrary independent object.
+                    if norm(sub(position(original[prop]), position(original[hand]))) < 35. {
+                        pose[prop] = attached_prop(original[prop], original[hand], pose[hand]);
+                    }
+                }
+            }
+        }
         let skin = self
             .0
             .bones
@@ -826,6 +879,51 @@ mod tests {
     }
     fn near(a: V, b: V) -> bool {
         norm(sub(a, b)) < 1e-5
+    }
+    #[test]
+    fn native_prop_preserves_relative_transform_after_hand_edit() {
+        let p = at([20., 25., 30.]);
+        let h = at([10., 20., 25.]);
+        let changed = mat(
+            [0., 0., 0.7071067811865475, 0.7071067811865475],
+            [500., 200., 100.],
+        );
+        let moved = attached_prop(p, h, changed);
+        let before = mul(p, inverse_rigid(h));
+        let after = mul(moved, inverse_rigid(changed));
+        for i in 0..4 {
+            for j in 0..4 {
+                assert!((before[i][j] - after[i][j]).abs() < 1e-8);
+            }
+        }
+    }
+    #[test]
+    #[ignore = "requires original SDK DOCTOR.RF2"]
+    fn sdk_doctor_folder_follows_edited_hand_but_respects_prop_edit() {
+        let game = crate::asset::GameRoot::detect().unwrap();
+        let data = std::fs::read(game.0.join("RF2/cutscenes/SCENE-12/DOCTOR.RF2")).unwrap();
+        let tape = PoseTape::read(&data).unwrap();
+        let names = tape.bone_info();
+        let prop = names
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case("papka"))
+            .unwrap();
+        let hand = names
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case("Bip01 L Hand"))
+            .unwrap();
+        let mut edits = vec![BoneEdit::default(); names.len()];
+        // Move the hand explicitly; folder must retain the original relation.
+        edits[hand].translation = [0.6, 0.3, 0.2];
+        let (_, before) = tape.evaluate(494, false, &[]).unwrap();
+        let (_, after) = tape.evaluate(494, false, &edits).unwrap();
+        let m = |x: [[f32; 4]; 4]| x.map(|r| r.map(|v| v as f64));
+        let a = mul(m(before[prop]), inverse_rigid(m(before[hand])));
+        let b = mul(m(after[prop]), inverse_rigid(m(after[hand])));
+        assert!(near(position(a), position(b)));
+        edits[prop].translation = [0.2, 0., 0.];
+        let (_, explicit) = tape.evaluate(494, false, &edits).unwrap();
+        assert!(!near(position(m(explicit[prop])), position(m(after[prop]))));
     }
     #[test]
     fn native_row_rotation_and_look_at_subtree() {

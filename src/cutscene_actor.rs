@@ -527,6 +527,48 @@ fn compact_keys(frames: u16, values: &[[u8; 6]]) -> (Vec<u16>, Vec<[u8; 6]>) {
     }
     (k, v)
 }
+/// Decode the native position key exactly as RF2 does, so the skeleton's
+/// local origin is shifted by the *quantized* PORT_ZERO displacement.
+fn decoded_position(key: [u8; 6]) -> [f64; 3] {
+    std::array::from_fn(|i| {
+        let u = u16::from_le_bytes([key[2 * i], key[2 * i + 1]]);
+        let e = ((u >> 10) & 31) as i32;
+        let sh = 10 - e;
+        let mut m = (u & 1023) as u32;
+        if sh >= 1 {
+            m >>= sh;
+        } else {
+            m <<= -sh;
+        }
+        if e > 0 {
+            m |= 1u32 << e;
+        }
+        m as f64 * if u & 0x8000 != 0 { -0.001 } else { 0.001 }
+    })
+}
+
+/// Native renderer subtracts PORT_ZERO from the cell transform; its origin
+/// is also used to position/light/cull the actor. Preserve a compact skeleton
+/// around its actual root instead of putting the entire cell displacement in
+/// every bone, which makes the model disappear in the original game.
+fn recenter_native_pose(world: &mut [M], zero: usize, root: usize) -> io::Result<()> {
+    let desired = std::array::from_fn(|k| -world[root][3][k]);
+    let port = decoded_position(encode_position(desired)?);
+    for (i, m) in world.iter_mut().enumerate() {
+        if i == zero {
+            *m = identity();
+            for k in 0..3 {
+                m[3][k] = port[k];
+            }
+        } else {
+            for k in 0..3 {
+                m[3][k] += port[k];
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Bake fully sampled, native cell-local bone global poses (cm), starting at the selected
 /// cutscene frame. Before/after the authored interval, hold its first/last pose.
 /// `total_frames` is the RF2 header's total tape count, matching the native camera tape.
@@ -560,6 +602,28 @@ pub fn bake_actor(
     }
     let l = layout(source)?;
     let n = l.bones.len();
+    let source_frames = u16(source, 4)?;
+    let [_, _, _, movement, hit, _, coll] = l.off;
+    // Stock cutscene actors can be one frame shorter than the camera.
+    // In a same-timing edit, retain native movement and PORT_ZERO as authored.
+    // Original Xenus proved that replacing these sections can make actors
+    // invisible even when the editor reconstructs their correct bone poses.
+    let preserve_native_services = l.zero_port.is_some()
+        && source_frames >= 3
+        && (total_frames == source_frames || total_frames == source_frames.saturating_add(1))
+        && movement > 0
+        && movement < hit
+        && matches!(hit - movement, v if v == source_frames as usize * 12 || v == source_frames as usize * 24);
+    let frame_count = if preserve_native_services {
+        source_frames
+    } else {
+        total_frames
+    };
+    let original_tape = if preserve_native_services {
+        Some(crate::rf2::PoseTape::read(source)?)
+    } else {
+        None
+    };
     if (total_frames as usize).saturating_mul(n).saturating_mul(64) > MAX_SAMPLE_BYTES
         || native_world_frames.iter().any(|f| f.len() != n)
     {
@@ -567,9 +631,9 @@ pub fn bake_actor(
             "Actor export pose dimensions exceed bound or do not match native skeleton",
         ));
     }
-    let mut pos = vec![Vec::<[u8; 6]>::with_capacity(total_frames as usize); n];
+    let mut pos = vec![Vec::<[u8; 6]>::with_capacity(frame_count as usize); n];
     let mut rot = pos.clone();
-    for frame in 0..total_frames {
+    for frame in 0..frame_count {
         let i = (frame as usize)
             .saturating_sub(first as usize)
             .min(native_world_frames.len() - 1);
@@ -578,20 +642,51 @@ pub fn bake_actor(
             .map(|m| m.map(|r| r.map(|v| v as f64)))
             .collect::<Vec<_>>();
         if let Some(z) = l.zero_port {
-            world[z] = identity();
+            if let Some(tape) = &original_tape {
+                let (_, original) = tape.evaluate(frame.min(tape.frames() - 1), false, &[])?;
+                let port = original[z][3].map(|v| v as f64 * 100.);
+                for (i, m) in world.iter_mut().enumerate() {
+                    if i == z {
+                        *m = original[z].map(|row| row.map(|v| v as f64));
+                        for k in 0..3 {
+                            m[3][k] = port[k];
+                        }
+                    } else {
+                        // Editor bone pose is already in native cell coordinates.
+                        // Native renderer subtracts the source port again.
+                        for k in 0..3 {
+                            m[3][k] += port[k];
+                        }
+                    }
+                }
+            } else {
+                let root = l
+                    .bones
+                    .iter()
+                    .enumerate()
+                    .find(|(i, b)| *i != z && b.parent.is_none())
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| err("Native actor has no independent skeleton root"))?;
+                recenter_native_pose(&mut world, z, root)?;
+            }
         }
         let mut inv = Vec::with_capacity(n);
         for m in &world {
             inv.push(inverse(*m)?);
         }
         for (bone, b) in l.bones.iter().enumerate() {
+            if preserve_native_services && l.zero_port == Some(bone) {
+                continue; // exact original compressed port tracks below
+            }
             let local = if let Some(parent) = b.parent {
                 mul(world[bone], inv[parent])
             } else {
                 world[bone]
             };
             let rt = if l.zero_port == Some(bone) {
-                identity()
+                // PORT_ZERO uses an identity bind; its animated translation
+                // is the cell-local placement used by the original renderer.
+                world[bone]
             } else {
                 mul(local, b.bind_inverse)
             };
@@ -609,10 +704,27 @@ pub fn bake_actor(
     new[1] = out.len();
     out.push(n as u8);
     for (i, b) in l.bones.iter().enumerate() {
-        let (k, p) = compact_keys(total_frames, &pos[i]);
-        let (kr, r) = compact_keys(total_frames, &rot[i]);
-        let mut tracks = pack_track(total_frames, &k, &p)?;
-        tracks.extend(pack_track(total_frames, &kr, &r)?);
+        if preserve_native_services && l.zero_port == Some(i) {
+            let size = u32(source, b.header + 23)? as usize;
+            out.extend_from_slice(bytes(source, b.header, 27 + size)?);
+            continue;
+        }
+        let (mut k, mut p) = compact_keys(frame_count, &pos[i]);
+        let (mut kr, mut r) = compact_keys(frame_count, &rot[i]);
+        // Original stock constant tracks carry at least three keys.
+        if preserve_native_services && frame_count >= 3 {
+            let mid = frame_count / 2;
+            if k.len() == 2 {
+                k.insert(1, mid);
+                p.insert(1, pos[i][mid as usize]);
+            }
+            if kr.len() == 2 {
+                kr.insert(1, mid);
+                r.insert(1, rot[i][mid as usize]);
+            }
+        }
+        let mut tracks = pack_track(frame_count, &k, &p)?;
+        tracks.extend(pack_track(frame_count, &kr, &r)?);
         out.extend_from_slice(&source[b.header..b.header + 23]);
         out.extend_from_slice(
             &(u32::try_from(tracks.len()).map_err(|_| err("RF2 track too large"))?).to_le_bytes(),
@@ -621,10 +733,11 @@ pub fn bake_actor(
     }
     // Preserve every skinning A/bind matrix and all six bone LOD tables. Only the
     // independent unweighted PORT_ZERO (already proven absent from mesh/LOD/hitmesh)
-    // is reset to identity; avoiding quantized cancellation gives exactly zero offset.
+    // has identity bind matrices; placement is carried in its animated position.
+    // Quantized recentering preserves the authored effective world pose.
     let matrix_start = out.len();
     out.extend_from_slice(&source[l.matrix_start..mesh]);
-    if let Some(z) = l.zero_port {
+    if let Some(z) = l.zero_port.filter(|_| !preserve_native_services) {
         let m = identity();
         for a in 0..2 {
             for r in 0..4 {
@@ -639,8 +752,12 @@ pub fn bake_actor(
     out.extend_from_slice(&source[mesh..l.mesh_end]);
     if movement != 0 && movement < source.len() {
         new[3] = out.len();
-        out.resize(out.len() + total_frames as usize * 12, 0);
-    } // cinematic positions are baked in native skeleton, not gameplay root motion
+        if preserve_native_services {
+            out.extend_from_slice(&source[movement..hit]);
+        } else {
+            out.resize(out.len() + frame_count as usize * 12, 0);
+        }
+    }
     new[4] = out.len();
     out.extend_from_slice(&source[hit..l.hit_end]);
     if parts != 0 && parts < source.len() {
@@ -648,15 +765,19 @@ pub fn bake_actor(
         out.extend_from_slice(&source[parts..l.part_end]);
     }
     new[6] = out.len();
-    out.extend_from_slice(&0u16.to_le_bytes()); // cutscene actor: no gameplay per-frame collision-box curves
-    out[4..6].copy_from_slice(&total_frames.to_le_bytes());
+    if preserve_native_services {
+        out.extend_from_slice(&source[coll..]);
+    } else {
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out[4..6].copy_from_slice(&frame_count.to_le_bytes());
     for (i, o) in new.into_iter().enumerate() {
         put32(&mut out, 6 + 4 * i, o)?;
     }
     // Self-parse the new skeleton before returning. Original material/mesh assets are not copied
     // separately; package deployment still requires the installed game.
     let tape = crate::rf2::PoseTape::read(&out)?;
-    if tape.frames() != total_frames || tape.bones() != n {
+    if tape.frames() != frame_count || tape.bones() != n {
         return Err(err("Baked RF2 self-check failed"));
     }
     debug_assert!(skel < mesh);
@@ -704,6 +825,21 @@ mod tests {
         let n = native_bone_matrix(&anchor, m);
         assert!(norm([n[3][0], n[3][1], n[3][2]], [100., 200., 300.]) < 0.001);
         assert!(norm([n[0][0], n[0][1], n[0][2]], [1., 0., 0.]) < 1e-5);
+    }
+    #[test]
+    fn native_actor_recentering_preserves_cell_pose_at_large_coordinates() {
+        let mut pose = [identity(), identity(), identity()];
+        pose[1][3] = [1612.5, 10379.3, 804.5, 1.];
+        pose[2][3] = [1620., 10490., 839., 1.];
+        let before = pose;
+        recenter_native_pose(&mut pose, 0, 1).unwrap();
+        assert!(pose[0][3][1].abs() > 10000.);
+        assert!(pose[1][3][1].abs() < 9.);
+        for i in 1..3 {
+            for k in 0..3 {
+                assert!((pose[i][3][k] - pose[0][3][k] - before[i][3][k]).abs() < 1e-8);
+            }
+        }
     }
     #[test]
     fn hold_key_compaction_keeps_transition_edges() {
@@ -803,7 +939,70 @@ mod tests {
     }
     #[test]
     #[ignore = "requires original SDK cutscene actor; no game launch"]
-    fn original_cutscene_actor_port_zero_neutralized_without_mesh_changes() {
+    fn original_cutscene_same_timing_preserves_native_services() {
+        let game = GameRoot::detect().unwrap();
+        let src = fs::read(game.0.join("RF2/cutscenes/SCENE-12/DOCTOR.RF2")).unwrap();
+        let l = layout(&src).unwrap();
+        let zero = l.zero_port.unwrap();
+        let tape = crate::rf2::PoseTape::read(&src).unwrap();
+        let n = tape.frames();
+        let mut frames = Vec::new();
+        for f in 0..n {
+            let (_, bones) = tape.evaluate(f, false, &[]).unwrap();
+            let z = bones[zero][3];
+            frames.push(
+                bones
+                    .into_iter()
+                    .map(|mut m| {
+                        for k in 0..3 {
+                            m[3][k] = (m[3][k] - z[k]) * 100.;
+                        }
+                        m
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let out = bake_actor("DOCTOR.RF2", &src, 0, n, &frames, &BTreeMap::new()).unwrap();
+        let b = layout(&out.data).unwrap();
+        assert_eq!(
+            &src[l.matrix_start..l.off[2]],
+            &out.data[b.matrix_start..b.off[2]]
+        );
+        assert_eq!(&src[l.off[3]..l.off[4]], &out.data[b.off[3]..b.off[4]]);
+        assert_eq!(&src[l.off[2]..l.mesh_end], &out.data[b.off[2]..b.mesh_end]);
+        let orig_port = l.bones[zero].header;
+        let new_port = b.bones[zero].header;
+        let bytes_n = 27 + u32(&src, orig_port + 23).unwrap() as usize;
+        assert_eq!(
+            &src[orig_port..orig_port + bytes_n],
+            &out.data[new_port..new_port + bytes_n]
+        );
+        let actual = crate::rf2::PoseTape::read(&out.data).unwrap();
+        let mut error = 0f32;
+        for f in (0..n).step_by(101) {
+            let (_, p) = actual.evaluate(f, false, &[]).unwrap();
+            let z = p[zero][3];
+            for i in 0..p.len() {
+                if i == zero {
+                    continue;
+                }
+                let effective = std::array::from_fn(|k| (p[i][3][k] - z[k]) * 100.);
+                error = error.max(norm(
+                    effective,
+                    [
+                        frames[f as usize][i][3][0],
+                        frames[f as usize][i][3][1],
+                        frames[f as usize][i][3][2],
+                    ],
+                ));
+            }
+        }
+        println!("Original stock sections preserved; effective bone error {error:.4}cm");
+        assert!(error < 8.);
+    }
+    #[test]
+    #[ignore = "requires original SDK cutscene actor; no game launch"]
+    fn original_cutscene_actor_port_zero_recenters_without_mesh_changes() {
         let game = GameRoot::detect().unwrap();
         let src = fs::read(game.0.join("RF2/cutscenes/SCENE-10/DOCTOR.RF2")).unwrap();
         let layout_src = layout(&src).unwrap();
@@ -836,15 +1035,22 @@ mod tests {
         for f in 0..3 {
             let (_, got) = t.evaluate(f, false, &[]).unwrap();
             let p = got[zero][3];
-            assert!(norm([p[0], p[1], p[2]], [0.; 3]) < 0.0001);
-            for (m, expected) in got.iter().zip(&frames[f as usize]) {
+            assert!(norm([p[0], p[1], p[2]], [0.; 3]) > 1.);
+            for (i, (m, expected)) in got.iter().zip(&frames[f as usize]).enumerate() {
+                if i == zero {
+                    continue;
+                }
                 max_error = max_error.max(norm(
-                    [m[3][0] * 100., m[3][1] * 100., m[3][2] * 100.],
+                    [
+                        (m[3][0] - p[0]) * 100.,
+                        (m[3][1] - p[1]) * 100.,
+                        (m[3][2] - p[2]) * 100.,
+                    ],
                     [expected[3][0], expected[3][1], expected[3][2]],
                 ));
             }
         }
-        println!("Original cutscene actor PORT_ZERO neutralized; max error {max_error:.4}cm");
+        println!("Original cutscene actor PORT_ZERO recentered; max error {max_error:.4}cm");
         assert!(max_error < 8.);
     }
 }
