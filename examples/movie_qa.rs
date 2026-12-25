@@ -46,7 +46,14 @@ fn main() {
             .unwrap();
         let model = ActorModel::load(&game, model::source(asset).unwrap()).unwrap();
         let full = std::env::args().any(|a| a == "--full");
-        let duration = if full { 15. } else { 1.5 };
+        let avi = std::env::args().any(|a| a == "--avi");
+        let duration = if avi {
+            4.0
+        } else if full {
+            15.
+        } else {
+            1.5
+        };
         let mut project = Project::default();
         project.set_duration(duration).unwrap();
         let transform = ActorTransform {
@@ -74,12 +81,12 @@ fn main() {
         r.camera.orbit(65., 5.);
         project.key(r.camera.key(duration));
         r.camera = original.clone();
-        let sound =
-            vital_filmmaker::audio::AudioClip::game(&game, "sounds/voices/player/HWOUND1.WAV")
-                .unwrap();
+        let sound = vital_filmmaker::audio::AudioClip::game(&game, "sounds/amb/BIRD1.WAV").unwrap();
         project.add_audio(sound, "Original audio".into(), 0.55);
         assert_eq!(project.duration, duration);
-        let preset = if full {
+        let preset = if avi {
+            movie::AVI_PRESETS[0]
+        } else if full {
             movie::PRESETS[0]
         } else {
             Preset {
@@ -89,11 +96,20 @@ fn main() {
             }
         };
         let count = preset.frames(project.duration);
-        let path = std::env::current_dir().unwrap().join(if full {
-            "qa/movie-074-15s.mp4"
+        let path = std::env::current_dir().unwrap().join(if avi {
+            "qa/movie-xenus-wmv3-2128.avi"
+        } else if full {
+            "qa/movie-079-15s.mp4"
         } else {
-            "qa/movie-074.mp4"
+            "qa/movie-079.mp4"
         });
+        r.preview_effects = false;
+        r.show_water = false;
+        r.show_details = false;
+        r.shadows_enabled = false;
+        r.bloom_enabled = false;
+        r.flares_enabled = false;
+        r.use_game_light = false;
         let mut target = r.movie_target(preset.width, preset.height).unwrap();
         let worker = movie::Worker::start(
             movie::find_ffmpeg().unwrap(),
@@ -121,6 +137,15 @@ fn main() {
             );
             assert_eq!((r.width, r.height), (480, 270));
             assert_eq!(r.selected, Some(id));
+            assert!(
+                !r.preview_effects
+                    && !r.show_water
+                    && !r.show_details
+                    && !r.shadows_enabled
+                    && !r.bloom_enabled
+                    && !r.flares_enabled
+                    && !r.use_game_light
+            );
             let signature = data.chunks_exact(4).step_by(19).fold(0u64, |acc, p| {
                 acc.wrapping_mul(31)
                     .wrapping_add(p[0] as u64 + 256 * p[1] as u64 + 65536 * p[2] as u64)
@@ -141,7 +166,7 @@ fn main() {
         r.set_time(0.).unwrap();
         r.draw().unwrap();
         let reflection = r.reflection_active;
-        println!("MP4 OK: {} frames, {changed} successive visual changes, output resolution verified; working viewport restored; reflection={reflection}; {:.2}s; file {}",count,now.elapsed().as_secs_f32(),path.display());
+        println!("VIDEO OK: {} frames, {changed} successive visual changes, output resolution verified; working viewport restored; reflection={reflection}; {:.2}s; file {}",count,now.elapsed().as_secs_f32(),path.display());
         drop(r);
         DestroyWindow(hwnd);
     }

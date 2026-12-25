@@ -115,6 +115,7 @@ fn main() {
             cells: 0,
             entities: vec![],
             grids: vec![],
+            detail_grids: vec![],
         };
         let mut r = Renderer::new(DxHwnd(hwnd), 640, 480, &scene).unwrap();
         r.use_game_light = false;

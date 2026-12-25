@@ -1,7 +1,7 @@
 //! Timeline edits operate on real source-time intervals; no media is stretched or recreated.
 use crate::{
     asset::Kind,
-    project::{AnimationSegment, CameraKey, Project, Track},
+    project::{AnimationSegment, Project, Track},
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Selection {
@@ -30,29 +30,22 @@ pub enum Mode {
     StretchOut,
 }
 #[derive(Clone)]
-pub struct Snapshot {
-    pub duration: f32,
-    pub duration_locked: bool,
-    pub environment: crate::environment::Environment,
-    pub tracks: Vec<Track>,
-    pub camera: Vec<CameraKey>,
+pub struct Snapshot(Project);
+impl std::ops::Deref for Snapshot {
+    type Target = Project;
+    fn deref(&self) -> &Project {
+        &self.0
+    }
 }
 impl Snapshot {
     pub fn take(p: &Project) -> Self {
-        Self {
-            duration: p.duration,
-            duration_locked: p.duration_locked,
-            environment: p.environment,
-            tracks: p.tracks.clone(),
-            camera: p.camera.clone(),
-        }
+        Self(p.clone())
     }
     pub fn restore(self, p: &mut Project) {
-        p.duration = self.duration;
-        p.duration_locked = self.duration_locked;
-        p.environment = self.environment;
-        p.tracks = self.tracks;
-        p.camera = self.camera;
+        let next_uid = p.next_track_uid.max(self.0.next_track_uid);
+        *p = self.0;
+        // Undo removes authored objects, not their allocated identities.
+        p.next_track_uid = next_uid;
     }
 }
 #[derive(Clone, Debug)]
@@ -114,6 +107,134 @@ fn minframe(fps: u32) -> f32 {
 fn clamp(v: f32, a: f32, b: f32) -> f32 {
     v.clamp(a, b.max(a))
 }
+/// Keep the selected key index stable, including legacy imported keys that
+/// are closer together than one current project frame. Never cross neighbours.
+fn move_key_time(
+    old: f32,
+    delta: f32,
+    prev: Option<f32>,
+    next: Option<f32>,
+    start: f32,
+    end: f32,
+    fps: u32,
+) -> f32 {
+    if !old.is_finite() || !delta.is_finite() || delta == 0. {
+        return old;
+    }
+    let step = minframe(fps);
+    let lo = prev
+        .map(|v| v + step.min((old - v).max(0.)))
+        .unwrap_or(start)
+        .max(start)
+        .min(old);
+    let hi = next
+        .map(|v| v - step.min((v - old).max(0.)))
+        .unwrap_or(end)
+        .min(end)
+        .max(old);
+    // lo <= old <= hi, including keys intentionally outside a trimmed duration.
+    snap(old + delta, fps).clamp(lo, hi)
+}
+fn frame_index(t: f32, fps: u32) -> f64 {
+    (t as f64 * fps.max(1) as f64).round()
+}
+/// A playhead-based deletion selects only the nearest key on that exact frame.
+pub fn camera_key_near(p: &Project, camera_id: u32, at: f32) -> Option<usize> {
+    if !at.is_finite() {
+        return None;
+    }
+    let target = frame_index(at, p.fps);
+    p.camera_keys(camera_id)?
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| k.t.is_finite() && frame_index(k.t, p.fps) == target)
+        .min_by(|(_, a), (_, b)| (a.t - at).abs().total_cmp(&(b.t - at).abs()))
+        .map(|(i, _)| i)
+}
+pub fn delete_camera_key_at(p: &mut Project, camera_id: u32, at: f32) -> bool {
+    let Some(i) = camera_key_near(p, camera_id, at) else {
+        return false;
+    };
+    delete_camera(p, Selection::Camera(i), camera_id)
+}
+/// Cut markers are deliberately separate from key selections.
+pub fn remove_cut(p: &mut Project, index: usize) -> bool {
+    if index >= p.director.cuts.len() {
+        return false;
+    }
+    p.director.cuts.remove(index);
+    true
+}
+/// Return the moved cut's new sorted index. Refuse occupied destination frames;
+/// unlike adding/replacing a cut, dragging must never overwrite another cut.
+pub fn move_cut(p: &mut Project, index: usize, at: f32) -> Result<usize, &'static str> {
+    if !at.is_finite() || at < 0. || at > p.duration {
+        return Err("Склейка выходит за длительность проекта");
+    }
+    let t = snap(at, p.fps);
+    if t > p.duration + 0.0001 {
+        return Err("Склейка выходит за длительность проекта");
+    }
+    let cut = *p.director.cuts.get(index).ok_or("Склейка не выбрана")?;
+    let target = frame_index(t, p.fps);
+    if p.director
+        .cuts
+        .iter()
+        .enumerate()
+        .any(|(i, c)| i != index && frame_index(c.t, p.fps) == target)
+    {
+        return Err("На этом кадре уже есть склейка");
+    }
+    p.director.cuts.remove(index);
+    let new_index = p.director.cuts.partition_point(|c| c.t < t);
+    p.director
+        .cuts
+        .insert(new_index, crate::camera_shots::CameraCut { t, ..cut });
+    Ok(new_index)
+}
+/// Validate the entire selection then remove in descending index order, so
+/// deleting a key never shifts the index of another selected key.
+pub fn delete_selected_keys(
+    p: &mut Project,
+    selections: &[Selection],
+    camera_id: u32,
+) -> Result<usize, &'static str> {
+    let mut list = Vec::new();
+    for &sel in selections {
+        if list.contains(&sel) {
+            continue;
+        }
+        let exists = match sel {
+            Selection::Camera(j) => p.camera_keys(camera_id).and_then(|v| v.get(j)).is_some(),
+            Selection::ActorKey(i, j) => {
+                p.tracks.get(i).and_then(|t| t.actor_keys.get(j)).is_some()
+            }
+            Selection::BoneKey(i, c, j) => p
+                .tracks
+                .get(i)
+                .and_then(|t| t.rig.channels.get(c))
+                .and_then(|ch| ch.keys.get(j))
+                .is_some(),
+            _ => false,
+        };
+        if !exists {
+            return Err("Выделение ключей устарело; выберите их заново");
+        }
+        list.push(sel);
+    }
+    list.sort_by_key(|s| match *s {
+        Selection::Camera(j) => (0, 0, 0, j),
+        Selection::ActorKey(i, j) => (1, i, 0, j),
+        Selection::BoneKey(i, c, j) => (2, i, c, j),
+        _ => unreachable!(),
+    });
+    let count = list.len();
+    for sel in list.into_iter().rev() {
+        let deleted = delete_camera(p, sel, camera_id);
+        debug_assert!(deleted);
+    }
+    Ok(count)
+}
 fn locked(t: &Track) -> bool {
     matches!(t.kind, Kind::Cell | Kind::Level)
 }
@@ -123,6 +244,7 @@ pub struct Drag {
     pub origin: f32,
     pub before: Snapshot,
     pub changed: bool,
+    pub camera_id: u32,
 }
 impl Drag {
     pub fn new(p: &Project, sel: Selection, mode: Mode, origin: f32) -> Self {
@@ -132,28 +254,32 @@ impl Drag {
             origin,
             before: Snapshot::take(p),
             changed: false,
+            camera_id: 0,
         }
     }
     pub fn apply(&mut self, p: &mut Project, now: f32) {
+        if !now.is_finite() || !self.origin.is_finite() {
+            return;
+        }
         let delta = snap(now - self.origin, p.fps);
         self.changed = false;
         let step = minframe(p.fps);
         match self.sel {
             Selection::Camera(i) => {
-                if let Some(old) = self.before.camera.get(i) {
-                    let lo = if i > 0 {
-                        self.before.camera[i - 1].t + step
-                    } else {
-                        0.
-                    };
-                    let hi = self
-                        .before
-                        .camera
-                        .get(i + 1)
-                        .map(|k| k.t - step)
-                        .unwrap_or(p.duration);
-                    let t = clamp(old.t + delta, lo, hi);
-                    if let Some(k) = p.camera.get_mut(i) {
+                let Some(keys) = self.before.camera_keys(self.camera_id) else {
+                    return;
+                };
+                if let Some(old) = keys.get(i) {
+                    let t = move_key_time(
+                        old.t,
+                        delta,
+                        i.checked_sub(1).map(|j| keys[j].t),
+                        keys.get(i + 1).map(|k| k.t),
+                        0.,
+                        p.duration,
+                        p.fps,
+                    );
+                    if let Some(k) = p.camera_keys_mut(self.camera_id).and_then(|v| v.get_mut(i)) {
                         k.t = t;
                         self.changed = (old.t - t).abs() > 1e-5
                     }
@@ -161,36 +287,50 @@ impl Drag {
             }
             Selection::ActorKey(i, j) => {
                 if let (Some(old), Some(t)) = (self.before.tracks.get(i), p.tracks.get_mut(i)) {
-                    if let Some(k) = old.actor_keys.get(j) {
-                        let lo = if j > 0 {
-                            old.actor_keys[j - 1].t + step
-                        } else {
-                            old.start
-                        };
-                        let hi = old
-                            .actor_keys
-                            .get(j + 1)
-                            .map(|k| k.t - step)
-                            .unwrap_or(old.end);
-                        let at = clamp(k.t + delta, lo, hi);
-                        t.actor_keys[j].t = at;
-                        self.changed = (k.t - at).abs() > 1e-5
+                    if old.rig.uid != t.rig.uid {
+                        return;
+                    }
+                    if let (Some(k), Some(target)) =
+                        (old.actor_keys.get(j), t.actor_keys.get_mut(j))
+                    {
+                        let at = move_key_time(
+                            k.t,
+                            delta,
+                            j.checked_sub(1).map(|i| old.actor_keys[i].t),
+                            old.actor_keys.get(j + 1).map(|k| k.t),
+                            old.start,
+                            old.end,
+                            p.fps,
+                        );
+                        target.t = at;
+                        self.changed = (k.t - at).abs() > 1e-5;
                     }
                 }
             }
             Selection::BoneKey(i, c, k) => {
                 if let (Some(old), Some(t)) = (self.before.tracks.get(i), p.tracks.get_mut(i)) {
-                    if let Some(keys) = old.rig.channels.get(c).map(|c| &c.keys) {
-                        if let Some(key) = keys.get(k) {
-                            let lo = if k > 0 {
-                                keys[k - 1].t + step
-                            } else {
-                                old.start
-                            };
-                            let hi = keys.get(k + 1).map(|k| k.t - step).unwrap_or(old.end);
-                            let at = clamp(key.t + delta, lo, hi);
-                            t.rig.channels[c].keys[k].t = at;
-                            self.changed = (at - key.t).abs() > 1e-5;
+                    if old.rig.uid != t.rig.uid {
+                        return;
+                    }
+                    if let (Some(before), Some(target)) =
+                        (old.rig.channels.get(c), t.rig.channels.get_mut(c))
+                    {
+                        if before.bone != target.bone || before.name != target.name {
+                            return;
+                        }
+                        let keys = &before.keys;
+                        if let (Some(key), Some(dest)) = (keys.get(k), target.keys.get_mut(k)) {
+                            let at = move_key_time(
+                                key.t,
+                                delta,
+                                k.checked_sub(1).map(|i| keys[i].t),
+                                keys.get(k + 1).map(|k| k.t),
+                                old.start,
+                                old.end,
+                                p.fps,
+                            );
+                            dest.t = at;
+                            self.changed = (key.t - at).abs() > 1e-5;
                         }
                     }
                 }
@@ -303,29 +443,45 @@ impl Drag {
     pub fn finish(self, p: &mut Project) -> Selection {
         match self.sel {
             Selection::Clip(i, j) => {
-                let t = &mut p.tracks[i];
-                let key = t.segments[j].start;
-                let id = t.segments[j].clip.clip_id;
+                let Some(t) = p.tracks.get_mut(i) else {
+                    return self.sel;
+                };
+                let Some(selected) = t.segments.get(j) else {
+                    return self.sel;
+                };
+                let key = selected.start;
+                // Rust's stable sort preserves original index order for equal
+                // start times; rank the exact selected occurrence, even if a
+                // duplicate clip ID/time is already present.
+                let rank = t
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, s)| {
+                        let ord = s.start.total_cmp(&key);
+                        ord.is_lt() || (ord.is_eq() && *n < j)
+                    })
+                    .count();
                 t.segments.sort_by(|a, b| a.start.total_cmp(&b.start));
-                Selection::Clip(
-                    i,
-                    t.segments
-                        .iter()
-                        .position(|s| s.start == key && s.clip.clip_id == id)
-                        .unwrap_or(j),
-                )
+                Selection::Clip(i, rank)
             }
             x => x,
         }
     }
 }
 pub fn delete(p: &mut Project, s: Selection) -> bool {
+    delete_camera(p, s, 0)
+}
+pub fn delete_camera(p: &mut Project, s: Selection, camera_id: u32) -> bool {
     match s {
         Selection::Camera(j) => {
-            if j >= p.camera.len() {
+            let Some(keys) = p.camera_keys_mut(camera_id) else {
+                return false;
+            };
+            if j >= keys.len() {
                 return false;
             }
-            p.camera.remove(j);
+            keys.remove(j);
             true
         }
         Selection::ActorKey(i, j) => {
@@ -490,6 +646,107 @@ mod tests {
         let a = v.at(250., 0., 1000., 30.);
         v.zoom_at(2., 0.25, 30.);
         assert!((v.at(250., 0., 1000., 30.) - a).abs() < 0.001);
+    }
+    fn cam(t: f32, x: f32) -> crate::project::CameraKey {
+        crate::project::CameraKey {
+            t,
+            position: [x, 0., 0.],
+            forward: [0., 0., 1.],
+            hfov_deg: 70.,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn exact_named_camera_deletion_preserves_adjacent_frames() {
+        let mut p = Project::default();
+        p.fps = 30;
+        p.key(cam(1., 99.));
+        let id = p
+            .director
+            .create("Second".into(), cam(29. / 30., 1.))
+            .unwrap();
+        p.key_camera(id, cam(1., 2.));
+        p.key_camera(id, cam(31. / 30., 3.));
+        assert!(delete_camera_key_at(&mut p, id, 1.001));
+        let keys = p.camera_keys(id).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].position[0], 1.);
+        assert_eq!(keys[1].position[0], 3.);
+        assert_eq!(p.camera.len(), 1);
+        assert!(!delete_camera_key_at(&mut p, id, 1.));
+    }
+    #[test]
+    fn close_subframe_drag_stays_ordered_and_keeps_selected_identity() {
+        let mut p = Project::default();
+        let id = p.director.create("Second".into(), cam(1., 1.)).unwrap();
+        p.key_camera(id, cam(1.005, 2.));
+        p.key_camera(id, cam(1.01, 3.));
+        let mut drag = Drag::new(&p, Selection::Camera(1), Mode::Move, 1.005);
+        drag.camera_id = id;
+        drag.apply(&mut p, 2.);
+        let keys = p.camera_keys(id).unwrap();
+        assert_eq!(keys[1].t, 1.005);
+        assert!(keys.windows(2).all(|w| w[0].t < w[1].t));
+        assert_eq!(drag.finish(&mut p), Selection::Camera(1));
+        assert_eq!(p.camera_keys(id).unwrap()[1].position[0], 2.);
+    }
+    #[test]
+    fn cut_moves_reject_occupied_frames_and_keep_camera() {
+        let mut p = Project::default();
+        let a = p.director.create("A".into(), cam(0., 1.)).unwrap();
+        let b = p.director.create("B".into(), cam(0., 2.)).unwrap();
+        assert!(p.director.set_cut(1., a));
+        assert!(p.director.set_cut(3., b));
+        let before = p.director.cuts.clone();
+        assert!(move_cut(&mut p, 0, 3.01).is_err());
+        assert_eq!(p.director.cuts, before);
+        assert_eq!(move_cut(&mut p, 0, 4.01), Ok(1));
+        assert_eq!(p.director.cuts[1].camera_id, a);
+        assert_eq!(p.director.cuts[1].t, 4.);
+        assert!(remove_cut(&mut p, 0));
+        assert_eq!(p.director.cuts.len(), 1);
+        assert_eq!(p.director.cuts[0].camera_id, a);
+    }
+    #[test]
+    fn undo_redo_preserve_track_uid_high_water_mark() {
+        let mut p = Project::default();
+        p.next_track_uid = 9;
+        let before = Snapshot::take(&p);
+        p.next_track_uid = 12;
+        let after = Snapshot::take(&p);
+        before.restore(&mut p);
+        assert_eq!(p.next_track_uid, 12);
+        p.next_track_uid = 15;
+        after.restore(&mut p);
+        assert_eq!(p.next_track_uid, 15);
+    }
+    #[test]
+    fn multiple_key_deletion_is_validated_and_stable() {
+        let mut p = Project::default();
+        let a = p.director.create("A".into(), cam(1., 1.)).unwrap();
+        p.key_camera(a, cam(2., 2.));
+        p.key_camera(a, cam(3., 3.));
+        let before = serde_json::to_value(&p).unwrap();
+        assert!(
+            delete_selected_keys(&mut p, &[Selection::Camera(0), Selection::Camera(42)], a)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&p).unwrap(), before);
+        assert_eq!(
+            delete_selected_keys(
+                &mut p,
+                &[
+                    Selection::Camera(0),
+                    Selection::Camera(2),
+                    Selection::Camera(0)
+                ],
+                a
+            ),
+            Ok(2)
+        );
+        let v = p.camera_keys(a).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].t, 2.);
     }
 }
 

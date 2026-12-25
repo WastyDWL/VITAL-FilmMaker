@@ -22,6 +22,8 @@ pub struct Vertex {
 pub struct Material {
     pub name: String,
     pub texture: Option<PathBuf>,
+    pub secondary: Option<PathBuf>,
+    pub fx: crate::material_shader::Fx,
     pub transparent: bool,
     pub filtered: bool,
     pub translucent: bool,
@@ -80,6 +82,20 @@ pub struct Batch {
     /// LV2: one color pair per vertex; empty only for RF2/static model mesh data.
     pub time_colors: Vec<TimeColor>,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct WaterArea {
+    pub center: [f32; 3],
+    pub half: [f32; 3],
+    pub level: f32,
+    pub yaw: f32,
+    pub priority: i32,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct NativeLight {
+    pub rgb: [f32; 3],
+    pub radius: f32,
+    pub dynamic: bool,
+}
 #[derive(Clone, Debug)]
 pub struct PlacedEntity {
     pub pid: u32,
@@ -94,6 +110,8 @@ pub struct PlacedEntity {
     pub cell_yaw: f32,
     pub layer: i32,
     pub condition: String,
+    pub water_area: Option<WaterArea>,
+    pub light: Option<NativeLight>,
 }
 #[derive(Clone, Debug)]
 pub struct MeshScene {
@@ -109,6 +127,7 @@ pub struct MeshScene {
     pub cells: usize,
     pub entities: Vec<PlacedEntity>,
     pub grids: Vec<crate::lightgrid::CellGrid>,
+    pub detail_grids: Vec<crate::grass::Grid>,
 }
 fn bad(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -369,10 +388,16 @@ fn parse_mesh(
                 (None, Some(n)) => n,
                 (None, None) => 0xff000000,
             };
+            let normal = if let Some(raw) = s.get(&0x10) {
+                let c = u32(raw, i * 4)?;
+                [(c >> 16) as u8, (c >> 8) as u8, c as u8].map(|v| v as f32 / 127.5 - 1.)
+            } else {
+                [0., 1., 0.]
+            };
             group.2.push(TimeColor::from_streams(day, night));
             group.0.push(Vertex {
                 position,
-                normal: [0., 1., 0.],
+                normal,
                 color,
                 uv,
                 light_uv,
@@ -465,9 +490,6 @@ pub(crate) fn material(
     } else {
         1
     };
-    let alphakey = m
-        .get("TYPE")
-        .is_some_and(|s| s.eq_ignore_ascii_case("alphakey"));
     let water = m
         .get("TYPE")
         .is_some_and(|s| s.eq_ignore_ascii_case("water"));
@@ -505,27 +527,44 @@ pub(crate) fn material(
             scale = [a[1].parse().unwrap_or(1.), a[2].parse().unwrap_or(1.)]
         }
     }
+    for (i, key) in ["UMULTIPLIER", "VMULTIPLIER"].iter().enumerate() {
+        scale[i] *= m
+            .get(&format!("TEXTURE{layer}_{key}"))
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.);
+    }
+    let fx = crate::material_shader::Fx::parse(&m, code, layer);
     Material {
         name: name.to_string(),
         texture,
-        transparent: !water && (alphakey || yes(m.get("TRANSPARENT"))),
+        secondary: if fx.surface == crate::material_shader::Surface::Bump {
+            m.get(&format!("TEXTURE{layer}_BUMP"))
+                .and_then(|v| texture_path(g, v))
+        } else {
+            m.get(if water {
+                "TEXTURE1_NAME"
+            } else {
+                "TEXTURE2_NAME"
+            })
+            .and_then(|v| texture_path(g, v))
+        },
+        fx,
+        transparent: fx.alpha_test,
         filtered: !m
             .get("FILTERING")
             .is_some_and(|s| s.eq_ignore_ascii_case("no")),
-        translucent: !water
-            && !alphakey
-            && (yes(m.get("TRANSLUCENT"))
-                || yes(m.get("BLENDING"))
-                || ((terrain || layered) && code > 0)),
+        translucent: fx.blend != crate::material_shader::Blend::Opaque,
         two_sided: yes(m.get("TWOSIDED")),
         layer: code,
-        vertex_alpha: (terrain || layered) && code == 1,
+        // TERRAIN pass 1 uses vertex alpha; LAYERED nonbase passes use LV2 masks.
+        vertex_alpha: terrain && code == 1,
         mask_texture: if terrain && code == 2 {
             m.get("TEXTUREMASK_NAME").and_then(|v| texture_path(g, v))
         } else {
             None
         },
-        mask_index: (layered && code == 2).then_some(data as usize),
+        mask_index: (layered && code > 0).then_some(data as usize),
         water: water_color,
         water_scale,
         water_reflection: water && yes(m.get("REALREFLECTION")),
@@ -591,9 +630,17 @@ fn entities(raw: &[u8]) -> io::Result<Vec<PlacedEntity>> {
             cell_yaw: 0.,
             layer: 0,
             condition: String::new(),
+            water_area: None,
+            light: None,
         };
         let mut has_origin = false;
         let mut fallback_sid = 0;
+        let mut water_level = None;
+        let mut extent = [0.; 3];
+        let mut priority = 0;
+        let mut dyn_color = [0.; 3];
+        let mut dyn_radius = 0.;
+        let mut dyn_intensity = 1.;
         for i in 0..count {
             let at = 14 + i * 7;
             let no = u16(b, at)? as usize;
@@ -624,6 +671,14 @@ fn entities(raw: &[u8]) -> io::Result<Vec<PlacedEntity>> {
                 ("the angles", 3) => e.angles = vec3()?,
                 ("Scale", 3) => e.scale = vec3()?,
                 ("Layer", 1) => e.layer = u32(b, off)? as i32,
+                ("Water Level", 2 | 4) => water_level = Some(f32(b, off)? / 100.),
+                ("xSize", 2 | 4) => extent[0] = f32(b, off)? / 100.,
+                ("ySize", 2 | 4) => extent[1] = f32(b, off)? / 100.,
+                ("zSize", 2 | 4) => extent[2] = f32(b, off)? / 100.,
+                ("Priority", 1) => priority = u32(b, off)? as i32,
+                ("Dynamic Color", 3) => dyn_color = vec3()?,
+                ("Dynamic R", 2 | 4) => dyn_radius = f32(b, off)? / 100.,
+                ("start Intensivity", 2 | 4) => dyn_intensity = f32(b, off)?,
                 ("CreateOnCondition" | "CreateOnLocations", 7) => {
                     let text = st()?;
                     if !text.is_empty() {
@@ -634,6 +689,40 @@ fn entities(raw: &[u8]) -> io::Result<Vec<PlacedEntity>> {
             }
         }
         e.lod_sid = fallback_sid;
+        if e.class.eq_ignore_ascii_case("lght")
+            && dyn_radius.is_finite()
+            && dyn_radius > 0.
+            && dyn_color.iter().all(|v| v.is_finite())
+            && dyn_color.iter().any(|v| *v > 0.)
+            && dyn_intensity.is_finite()
+        {
+            // Fake/baked lights already contribute to LV2 lightmaps. Only the native Dynamic fields count.
+            let factor = if dyn_color.iter().any(|v| *v > 1.) {
+                1. / 255.
+            } else {
+                1.
+            };
+            e.light = Some(NativeLight {
+                rgb: dyn_color.map(|v| (v * factor * dyn_intensity).clamp(0., 8.)),
+                radius: dyn_radius.clamp(0.01, 1000.),
+                dynamic: true,
+            });
+        }
+
+        if e.class.eq_ignore_ascii_case("extA") {
+            if let Some(level) = water_level.filter(|v| v.is_finite()) {
+                if extent.iter().all(|v| v.is_finite() && *v > 0.) {
+                    e.water_area = Some(WaterArea {
+                        center: e.origin,
+                        half: extent,
+                        level,
+                        yaw: e.angles[1],
+                        priority,
+                    });
+                }
+            }
+        }
+
         if has_origin
             && e.origin
                 .iter()
@@ -648,6 +737,124 @@ fn entities(raw: &[u8]) -> io::Result<Vec<PlacedEntity>> {
         return Err(bad("LV2 entity stream size mismatch"));
     }
     Ok(result)
+}
+/// Native Water Level volumes are local half-extents in centimetres. Real water
+/// polygons are restricted to volumes at their authored height. Fake pool quads
+/// and levels with no matching marker retain exactly their authored geometry.
+fn clip_water(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    colors: &mut Vec<TimeColor>,
+    areas: &[WaterArea],
+) {
+    if areas.is_empty() || vertices.is_empty() || indices.is_empty() {
+        return;
+    }
+    let distance = |v: &Vertex, a: &WaterArea, side: usize| {
+        let (sn, cs) = a.yaw.sin_cos();
+        let x = v.position[0] - a.center[0];
+        let z = v.position[2] - a.center[2];
+        let local = [x * cs - z * sn, x * sn + z * cs];
+        match side {
+            0 => a.half[0] - local[0],
+            1 => a.half[0] + local[0],
+            2 => a.half[2] - local[1],
+            _ => a.half[2] + local[1],
+        }
+    };
+    if areas.iter().any(|a| {
+        vertices
+            .iter()
+            .all(|v| (0..4).all(|side| distance(v, a, side) >= -0.001))
+    }) {
+        return;
+    }
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let vc = |a: (Vertex, TimeColor), b: (Vertex, TimeColor), t: f32| {
+        let c = |x: Option<[u8; 3]>, y: Option<[u8; 3]>| {
+            if let (Some(x), Some(y)) = (x, y) {
+                Some(std::array::from_fn(|i| {
+                    mix(x[i] as f32, y[i] as f32, t).round() as u8
+                }))
+            } else {
+                x.or(y)
+            }
+        };
+        let color = (0..4).fold(0u32, |acc, i| {
+            acc | ((mix(
+                ((a.0.color >> (i * 8)) & 255) as f32,
+                ((b.0.color >> (i * 8)) & 255) as f32,
+                t,
+            )
+            .round() as u32)
+                << (i * 8))
+        });
+        (
+            Vertex {
+                position: std::array::from_fn(|i| mix(a.0.position[i], b.0.position[i], t)),
+                normal: std::array::from_fn(|i| mix(a.0.normal[i], b.0.normal[i], t)),
+                color,
+                uv: std::array::from_fn(|i| mix(a.0.uv[i], b.0.uv[i], t)),
+                light_uv: std::array::from_fn(|i| mix(a.0.light_uv[i], b.0.light_uv[i], t)),
+                mask_uv: std::array::from_fn(|i| mix(a.0.mask_uv[i], b.0.mask_uv[i], t)),
+            },
+            TimeColor {
+                day: c(a.1.day, b.1.day),
+                night: c(a.1.night, b.1.night),
+            },
+        )
+    };
+    let mut out = vec![];
+    let mut ix = vec![];
+    let mut tc = vec![];
+    for tri in indices.chunks_exact(3) {
+        let initial: Vec<_> = tri
+            .iter()
+            .map(|i| {
+                (
+                    vertices[*i as usize],
+                    colors.get(*i as usize).copied().unwrap_or_default(),
+                )
+            })
+            .collect();
+        for a in areas {
+            let mut poly = initial.clone();
+            for side in 0..4 {
+                if poly.is_empty() {
+                    break;
+                }
+                let mut next = vec![];
+                let mut prev = *poly.last().unwrap();
+                let mut d0 = distance(&prev.0, a, side);
+                for cur in poly {
+                    let d1 = distance(&cur.0, a, side);
+                    if (d0 >= 0.) != (d1 >= 0.) {
+                        next.push(vc(prev, cur, (d0 / (d0 - d1)).clamp(0., 1.)));
+                    }
+                    if d1 >= 0. {
+                        next.push(cur)
+                    }
+                    prev = cur;
+                    d0 = d1;
+                }
+                poly = next;
+            }
+            if poly.len() < 3 {
+                continue;
+            }
+            let start = out.len() as u32;
+            for (v, c) in poly.iter() {
+                out.push(*v);
+                tc.push(*c);
+            }
+            for j in 1..poly.len() - 1 {
+                ix.extend([start, start + j as u32, start + j as u32 + 1]);
+            }
+        }
+    }
+    *vertices = out;
+    *indices = ix;
+    *colors = tc;
 }
 fn masks(raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
     let o = u32(raw, 0x54)? as usize;
@@ -702,6 +909,7 @@ pub fn load_level(g: &GameRoot, rel: &str) -> io::Result<MeshScene> {
         parse_mesh(&unpack(blob)?, &mut groups)?;
         p += sz;
     }
+    let level_entities = entities(&raw)?;
     let mut idx = HashMap::new();
     index_materials(&g.0, &g.0.join("materials"), &mut idx);
     let mut lo = [f32::INFINITY; 3];
@@ -710,7 +918,7 @@ pub fn load_level(g: &GameRoot, rel: &str) -> io::Result<MeshScene> {
     let mut triangles = 0;
     let mut missing = 0;
     let mut batches = vec![];
-    for (GroupKey(mat, lm, code, data), (mut v, i, time_colors)) in groups {
+    for (GroupKey(mat, lm, code, data), (mut v, mut i, mut time_colors)) in groups {
         let name = if mat >= 0 {
             names
                 .get(mat as usize)
@@ -720,6 +928,19 @@ pub fn load_level(g: &GameRoot, rel: &str) -> io::Result<MeshScene> {
             "UNKNOWN"
         };
         let m = material(g, &idx, name, code, data);
+        if m.water_reflection {
+            if let Some(level) = v.first().map(|p| p.position[1]) {
+                let areas: Vec<_> = level_entities
+                    .iter()
+                    .filter_map(|e| e.water_area)
+                    .filter(|a| (a.level - level).abs() < 0.05)
+                    .collect();
+                clip_water(&mut v, &mut i, &mut time_colors, &areas);
+            }
+        }
+        if v.is_empty() || i.is_empty() {
+            continue;
+        }
         if m.texture.is_none() {
             missing += 1
         }
@@ -731,8 +952,7 @@ pub fn load_level(g: &GameRoot, rel: &str) -> io::Result<MeshScene> {
             v.uv[0] *= m.scale[0];
             v.uv[1] *= m.scale[1];
             // Water textures are reflection/detail maps, not a cutout diffuse surface.
-            if let Some(color) = m.water {
-                v.color = color;
+            if m.water.is_some() {
                 v.uv = [
                     v.position[0] / m.water_scale[0],
                     v.position[2] / m.water_scale[1],
@@ -763,7 +983,11 @@ pub fn load_level(g: &GameRoot, rel: &str) -> io::Result<MeshScene> {
         triangles,
         missing_mat: missing,
         cells: 1,
-        entities: entities(&raw)?,
+        entities: level_entities,
+        detail_grids: crate::grass::Grid::from_lv2(&raw)
+            .ok()
+            .into_iter()
+            .collect(),
         grids: crate::lightgrid::Grid::from_lv2(&raw)
             .ok()
             .map(|grid| crate::lightgrid::CellGrid {
@@ -786,18 +1010,199 @@ pub fn place_cell(p: [f32; 3], cell: &crate::asset::Cell, center: &crate::asset:
         -p[0] * sn + p[2] * cs + (cell.row as i32 - center.row as i32) as f32 * 200.,
     ]
 }
-pub fn load_region(
-    g: &GameRoot,
-    cells: &[crate::asset::Cell],
-    smid: u16,
-    radius: u16,
-) -> io::Result<MeshScene> {
-    let center = cells
-        .iter()
-        .find(|c| c.smid == smid)
-        .ok_or_else(|| bad("SMID not found"))?;
-    let mut result = MeshScene {
-        name: format!("SMID {} | {}:{}", smid, center.col, center.row),
+/// Native cell identity in one installed-game session. The renderer must also
+/// be using the same game root; re-opening a map/installation starts a new cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellIdentity {
+    pub smid: u16,
+    pub tile: u16,
+    pub rotation: u8,
+    pub height: Option<u8>,
+    pub level: String,
+}
+impl CellIdentity {
+    pub fn from_cell(cell: &crate::asset::Cell) -> Self {
+        Self {
+            smid: cell.smid,
+            tile: cell.tile,
+            rotation: cell.rotation % 4,
+            height: cell.height,
+            level: cell.level.clone(),
+        }
+    }
+}
+/// Provenance of one complete native cell inside the assembled scene. Ranges
+/// are global in that MeshScene, but every batch/light/mask is local to this
+/// cell. No new fields on MeshScene: RF2, sky and test constructors unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellSpan {
+    pub identity: CellIdentity,
+    /// Hash of original cell render resources before stable-world placement.
+    /// Computed off the GPU thread for streamed loads; a changed native cell
+    /// cannot alias a still-resident terrain VB/lightmap with the same SMID.
+    pub content_key: u64,
+    pub batches: std::ops::Range<usize>,
+    pub lightmaps: std::ops::Range<usize>,
+    pub masks: std::ops::Range<usize>,
+    pub entities: std::ops::Range<usize>,
+    pub grids: std::ops::Range<usize>,
+    pub detail_grids: std::ops::Range<usize>,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub missing_mat: usize,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionLayout {
+    pub anchor: CellIdentity,
+    pub focus_smid: u16,
+    pub requested: Vec<u16>,
+    pub spans: Vec<CellSpan>,
+}
+impl RegionLayout {
+    pub(crate) fn new(anchor: &crate::asset::Cell, focus_smid: u16, requested: Vec<u16>) -> Self {
+        Self {
+            anchor: CellIdentity::from_cell(anchor),
+            focus_smid,
+            requested,
+            spans: vec![],
+        }
+    }
+    pub fn complete(&self) -> bool {
+        self.requested
+            .iter()
+            .copied()
+            .eq(self.spans.iter().map(|s| s.identity.smid))
+    }
+    /// A valid layout is in source order, has contiguous nonoverlapping spans,
+    /// and belongs to the exact scene. The renderer must validate before using
+    /// provenance from an asynchronous worker/other map.
+    pub fn valid_for(&self, scene: &MeshScene) -> bool {
+        if self.spans.len() != scene.cells || self.spans.len() > self.requested.len() {
+            return false;
+        }
+        let mut requested = self.requested.iter().copied();
+        let mut last = [0usize; 6];
+        let mut counts = [0usize; 3];
+        for span in &self.spans {
+            if !requested.any(|id| id == span.identity.smid) {
+                return false;
+            }
+            for (i, range) in [
+                &span.batches,
+                &span.lightmaps,
+                &span.masks,
+                &span.entities,
+                &span.grids,
+                &span.detail_grids,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if range.start != last[i] || range.end < range.start {
+                    return false;
+                }
+                last[i] = range.end;
+            }
+            counts[0] = counts[0].saturating_add(span.vertices);
+            counts[1] = counts[1].saturating_add(span.triangles);
+            counts[2] = counts[2].saturating_add(span.missing_mat);
+        }
+        if last
+            != [
+                scene.batches.len(),
+                scene.lightmaps.len(),
+                scene.masks.len(),
+                scene.entities.len(),
+                scene.grids.len(),
+                scene.detail_grids.len(),
+            ]
+            || counts != [scene.vertices, scene.triangles, scene.missing_mat]
+        {
+            return false;
+        }
+        // Every material must reference only this cell's original maps. This
+        // is the essential invariant that makes retaining a GPU batch safe.
+        self.spans.iter().all(|span| {
+            scene.batches[span.batches.clone()].iter().all(|b| {
+                b.lightmap.is_none_or(|i| span.lightmaps.contains(&i))
+                    && b.material
+                        .mask_index
+                        .is_none_or(|i| span.masks.contains(&i))
+            })
+        })
+    }
+    /// New batch ordinal -> old batch ordinal for identical placed native
+    /// cells. An RF2 or unrelated project anchor can never share this map.
+    /// Call valid_for for both actual scenes before reuse.
+    pub fn reusable_batches(&self, previous: &RegionLayout) -> Vec<Option<usize>> {
+        let n = self.spans.last().map_or(0, |s| s.batches.end);
+        let mut out = vec![None; n];
+        if self.anchor != previous.anchor {
+            return out;
+        }
+        for new in &self.spans {
+            if let Some(old) = previous.spans.iter().find(|old| {
+                old.identity == new.identity
+                    && old.content_key == new.content_key
+                    && old.batches.len() == new.batches.len()
+                    && old.lightmaps.len() == new.lightmaps.len()
+                    && old.masks.len() == new.masks.len()
+                    && old.vertices == new.vertices
+                    && old.triangles == new.triangles
+            }) {
+                for (n, o) in new.batches.clone().zip(old.batches.clone()) {
+                    if let Some(slot) = out.get_mut(n) {
+                        *slot = Some(o);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+fn native_cell_content_key(mesh: &MeshScene) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for batch in &mesh.batches {
+        // Vertex is #[repr(C)] and exactly 52 initialized bytes (see ABI test).
+        // Indices likewise have no padding. Hash bulk streams instead of
+        // cloning/comparing millions of per-vertex floats on the UI thread.
+        unsafe {
+            hash.write(std::slice::from_raw_parts(
+                batch.vertices.as_ptr().cast::<u8>(),
+                batch.vertices.len() * std::mem::size_of::<Vertex>(),
+            ));
+            hash.write(std::slice::from_raw_parts(
+                batch.indices.as_ptr().cast::<u8>(),
+                batch.indices.len() * std::mem::size_of::<u32>(),
+            ));
+        }
+        batch.vertices.len().hash(&mut hash);
+        batch.indices.len().hash(&mut hash);
+        batch.lightmap.hash(&mut hash);
+        // MAT debug rendering covers paths, all shader/alpha flags and float
+        // parameters; deterministic within the same process and install.
+        format!("{:?}", batch.material).hash(&mut hash);
+        for c in &batch.time_colors {
+            c.day.hash(&mut hash);
+            c.night.hash(&mut hash);
+        }
+    }
+    for data in &mesh.lightmaps {
+        data.len().hash(&mut hash);
+        hash.write(data);
+    }
+    for data in &mesh.masks {
+        data.len().hash(&mut hash);
+        hash.write(data);
+    }
+    hash.finish()
+}
+/// Empty native region in the fixed scene coordinate frame. Streamed cells can
+/// have a different focus SMID, but must always use the original anchor for placement.
+pub(crate) fn empty_region(center: &crate::asset::Cell, focus: u16) -> MeshScene {
+    MeshScene {
+        name: format!("SMID {} | {}:{}", focus, center.col, center.row),
         batches: vec![],
         lightmaps: vec![],
         masks: vec![],
@@ -809,66 +1214,171 @@ pub fn load_region(
         cells: 0,
         entities: vec![],
         grids: vec![],
+        detail_grids: vec![],
+    }
+}
+/// Move one untransformed LV2 mesh into the scene's fixed coordinate frame.
+/// Shared by ordinary region loading and the streamed LRU so both render identically.
+pub(crate) fn append_region_cell(
+    result: &mut MeshScene,
+    mut mesh: MeshScene,
+    cell: &crate::asset::Cell,
+    center: &crate::asset::Cell,
+) -> CellSpan {
+    let span = CellSpan {
+        identity: CellIdentity::from_cell(cell),
+        content_key: native_cell_content_key(&mesh),
+        batches: result.batches.len()..result.batches.len() + mesh.batches.len(),
+        lightmaps: result.lightmaps.len()..result.lightmaps.len() + mesh.lightmaps.len(),
+        masks: result.masks.len()..result.masks.len() + mesh.masks.len(),
+        entities: result.entities.len()..result.entities.len() + mesh.entities.len(),
+        grids: result.grids.len()..result.grids.len() + mesh.grids.len(),
+        detail_grids: result.detail_grids.len()
+            ..result.detail_grids.len() + mesh.detail_grids.len(),
+        vertices: mesh.vertices,
+        triangles: mesh.triangles,
+        missing_mat: mesh.missing_mat,
     };
-    for cell in cells.iter().filter(|c| {
-        c.col.abs_diff(center.col) <= radius.min(1)
-            && c.row.abs_diff(center.row) <= radius.min(1)
-            && !c.level.is_empty()
-    }) {
-        let rel = format!("lev/{}", cell.level.replace('\\', "/"));
-        let mut mesh = load_level(g, &rel)?;
-        let lm_offset = result.lightmaps.len();
-        let mask_offset = result.masks.len();
-        let mask_count = mesh.masks.len();
-        let lm_count = mesh.lightmaps.len();
-        for b in &mut mesh.batches {
-            b.lightmap = b.lightmap.filter(|i| *i < lm_count).map(|i| i + lm_offset);
-            b.material.mask_index = b
-                .material
-                .mask_index
-                .filter(|_| mask_count > 0)
-                .map(|i| mask_offset + i.min(mask_count - 1));
-            for v in &mut b.vertices {
-                v.position = place_cell(v.position, cell, center);
-                if b.material.water.is_some() {
-                    v.uv = [
-                        v.position[0] / b.material.water_scale[0],
-                        v.position[2] / b.material.water_scale[1],
-                    ];
-                }
-                for i in 0..3 {
-                    result.min[i] = result.min[i].min(v.position[i]);
-                    result.max[i] = result.max[i].max(v.position[i]);
-                }
+    let lm_offset = result.lightmaps.len();
+    let mask_offset = result.masks.len();
+    let mask_count = mesh.masks.len();
+    let lm_count = mesh.lightmaps.len();
+    for b in &mut mesh.batches {
+        b.lightmap = b.lightmap.filter(|i| *i < lm_count).map(|i| i + lm_offset);
+        b.material.mask_index = b
+            .material
+            .mask_index
+            .filter(|_| mask_count > 0)
+            .map(|i| mask_offset + i.min(mask_count - 1));
+        for v in &mut b.vertices {
+            v.position = place_cell(v.position, cell, center);
+            let angle = cell.rotation as f32 * std::f32::consts::FRAC_PI_2;
+            let (sn, cs) = angle.sin_cos();
+            let [x, y, z] = v.normal;
+            v.normal = [x * cs + z * sn, y, z * cs - x * sn];
+            if b.material.water.is_some() {
+                v.uv = [
+                    v.position[0] / b.material.water_scale[0],
+                    v.position[2] / b.material.water_scale[1],
+                ];
+            }
+            for i in 0..3 {
+                result.min[i] = result.min[i].min(v.position[i]);
+                result.max[i] = result.max[i].max(v.position[i]);
             }
         }
-        result.vertices += mesh.vertices;
-        result.triangles += mesh.triangles;
-        result.missing_mat += mesh.missing_mat;
-        result.cells += 1;
-        result.lightmaps.append(&mut mesh.lightmaps);
-        result.masks.append(&mut mesh.masks);
-        result.batches.append(&mut mesh.batches);
-        for mut grid in mesh.grids {
-            grid.offset = place_cell([0.; 3], cell, center);
-            grid.yaw = cell.rotation as f32 * std::f32::consts::FRAC_PI_2;
-            result.grids.push(grid);
+    }
+    result.vertices += mesh.vertices;
+    result.triangles += mesh.triangles;
+    result.missing_mat += mesh.missing_mat;
+    result.cells += 1;
+    result.lightmaps.append(&mut mesh.lightmaps);
+    result.masks.append(&mut mesh.masks);
+    result.batches.append(&mut mesh.batches);
+    for mut grid in mesh.detail_grids {
+        grid.offset = place_cell([0.; 3], cell, center);
+        grid.yaw = cell.rotation as f32 * std::f32::consts::FRAC_PI_2;
+        result.detail_grids.push(grid);
+    }
+    for mut grid in mesh.grids {
+        grid.offset = place_cell([0.; 3], cell, center);
+        grid.yaw = cell.rotation as f32 * std::f32::consts::FRAC_PI_2;
+        result.grids.push(grid);
+    }
+    for mut e in mesh.entities {
+        e.origin = place_cell(e.origin, cell, center);
+        if let Some(area) = &mut e.water_area {
+            area.center = place_cell(area.center, cell, center);
+            area.level += place_cell([0.; 3], cell, center)[1];
+            area.yaw += (cell.rotation % 4) as f32 * std::f32::consts::FRAC_PI_2;
         }
-        for mut e in mesh.entities {
-            e.origin = place_cell(e.origin, cell, center);
-            e.cell_yaw = cell.rotation as f32 * std::f32::consts::FRAC_PI_2;
-            e.smid = cell.smid;
-            result.entities.push(e);
-        }
+        e.cell_yaw = cell.rotation as f32 * std::f32::consts::FRAC_PI_2;
+        e.smid = cell.smid;
+        result.entities.push(e);
+    }
+    span
+}
+pub fn load_region(
+    g: &GameRoot,
+    cells: &[crate::asset::Cell],
+    smid: u16,
+    radius: u16,
+) -> io::Result<MeshScene> {
+    Ok(load_region_with_layout(g, cells, smid, radius)?.0)
+}
+/// Strict original region with stable per-cell provenance for GPU reuse.
+pub fn load_region_with_layout(
+    g: &GameRoot,
+    cells: &[crate::asset::Cell],
+    smid: u16,
+    radius: u16,
+) -> io::Result<(MeshScene, RegionLayout)> {
+    let center = cells
+        .iter()
+        .find(|c| c.smid == smid)
+        .ok_or_else(|| bad("SMID not found"))?;
+    let selected: Vec<_> = cells
+        .iter()
+        .filter(|c| {
+            c.col.abs_diff(center.col) <= radius.min(1)
+                && c.row.abs_diff(center.row) <= radius.min(1)
+                && !c.level.is_empty()
+        })
+        .collect();
+    let mut result = empty_region(center, smid);
+    let mut layout = RegionLayout::new(center, smid, selected.iter().map(|c| c.smid).collect());
+    for cell in selected {
+        let rel = format!("lev/{}", cell.level.replace('\\', "/"));
+        let mesh = load_level(g, &rel)?;
+        layout
+            .spans
+            .push(append_region_cell(&mut result, mesh, cell, center));
     }
     if result.cells == 0 {
         return Err(bad("Empty region"));
     }
-    Ok(result)
+    if !layout.valid_for(&result) || !layout.complete() {
+        return Err(bad("Inconsistent LV2 region provenance"));
+    }
+    Ok((result, layout))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn water_volume_clips_without_changing_height() {
+        let mut v = vec![];
+        for p in [[-2., -1., -2.], [2., -1., -2.], [0., -1., 2.]] {
+            v.push(Vertex {
+                position: p,
+                normal: [0., 1., 0.],
+                color: 0xffffffff,
+                uv: [p[0], p[2]],
+                light_uv: [0.5; 2],
+                mask_uv: [0.5; 2],
+            })
+        }
+        let mut i = vec![0, 1, 2];
+        let mut c = vec![TimeColor::default(); 3];
+        clip_water(
+            &mut v,
+            &mut i,
+            &mut c,
+            &[WaterArea {
+                center: [0.; 3],
+                half: [1., 3., 1.],
+                level: -1.,
+                yaw: 0.,
+                priority: 0,
+            }],
+        );
+        assert!(!i.is_empty());
+        assert_eq!(v.len(), c.len());
+        assert!(v.iter().all(|v| v.position[0].abs() <= 1.0001
+            && v.position[2].abs() <= 1.0001
+            && v.position[1] == -1.));
+    }
+
     #[test]
     fn time_colors_preserve_original_streams_and_alpha() {
         let c = TimeColor::from_streams(Some(0x11aabbcc), Some(0x44010203));

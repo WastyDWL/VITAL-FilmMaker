@@ -134,7 +134,15 @@ impl Track {
         let a = &w[0];
         let b = &w[1];
         let u = ((t - a.t) / (b.t - a.t)).clamp(0., 1.);
-        let s = u * u * (3. - 2. * u);
+        // Original cutscene PORT_ZERO keys are sampled at native RF2 frames.
+        // Match native fractional-frame interpolation, not artistic smoothstep;
+        // otherwise the actor root and its animated skeleton diverge between keys.
+        let native = self.relative.as_ref().is_some_and(|p| {
+            p.replace('\\', "/")
+                .to_ascii_lowercase()
+                .starts_with("rf2/cutscenes/")
+        });
+        let s = if native { u } else { u * u * (3. - 2. * u) };
         let angle =
             |a: f32, b: f32| (a + ((b - a + 180.).rem_euclid(360.) - 180.) * s).rem_euclid(360.);
         Some(ActorTransform {
@@ -180,6 +188,40 @@ pub struct CameraKey {
     pub interpolation: CameraInterpolation,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OriginalSceneActor {
+    pub uid: u64,
+    pub relative: String,
+    pub fingerprint: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OriginalSceneParticle {
+    pub uid: u64,
+    pub id: u32,
+    pub fingerprint: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeSceneInfo {
+    pub source_name: Option<String>,
+    pub smid: u16,
+    pub first: u16,
+    pub fps: u32,
+    #[serde(default)]
+    pub original_actors: Vec<OriginalSceneActor>,
+    #[serde(default)]
+    pub original_particles: Vec<OriginalSceneParticle>,
+}
+/// Ignore the currently sampled actor pose when authored transform keys exist.
+pub fn actor_fingerprint(track: &Track) -> u64 {
+    let mut t = track.clone();
+    if let Some(k) = t.actor_keys.first() {
+        t.actor = Some(k.transform.clone());
+    }
+    let data = serde_json::to_vec(&t).unwrap_or_default();
+    data.into_iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ (b as u64)).wrapping_mul(0x100000001b3)
+    })
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub version: u32,
     pub name: String,
@@ -193,7 +235,19 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub camera: Vec<CameraKey>,
     #[serde(default)]
+    pub director: crate::camera_shots::Director,
+    #[serde(default)]
+    pub mixer: crate::audio::AudioMixer,
+    #[serde(default)]
+    pub subtitles: crate::dialogue::SubtitleTrack,
+    #[serde(default)]
+    pub burn_subtitles: bool,
+    #[serde(default)]
     pub native_captures: Vec<crate::bridge::NativePose>,
+    #[serde(default)]
+    pub native_scene: Option<NativeSceneInfo>,
+    #[serde(default)]
+    pub next_track_uid: u64,
 }
 impl Default for Project {
     fn default() -> Self {
@@ -206,7 +260,13 @@ impl Default for Project {
             fps: 30,
             tracks: vec![],
             camera: vec![],
+            director: Default::default(),
+            mixer: Default::default(),
+            subtitles: Default::default(),
+            burn_subtitles: false,
             native_captures: vec![],
+            native_scene: None,
+            next_track_uid: 1,
         }
     }
 }
@@ -256,33 +316,68 @@ impl Project {
     }
 
     pub fn ensure_track_ids(&mut self) {
-        let mut used = std::collections::HashSet::new();
-        let mut next = self
-            .tracks
-            .iter()
-            .map(|t| t.rig.uid)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(1);
-        for t in &mut self.tracks {
-            if t.rig.uid == 0 || !used.insert(t.rig.uid) {
-                t.rig.uid = next;
-                used.insert(next);
-                next = next.saturating_add(1);
+        use std::collections::HashSet;
+        let mut existing = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        for t in &self.tracks {
+            if t.rig.uid != 0 && !existing.insert(t.rig.uid) {
+                ambiguous.insert(t.rig.uid);
             }
         }
-        let ids: std::collections::HashSet<_> = self.tracks.iter().map(|t| t.rig.uid).collect();
+        let mut used = HashSet::new();
+        let mut next = self
+            .next_track_uid
+            .max(
+                self.tracks
+                    .iter()
+                    .map(|t| t.rig.uid)
+                    .filter(|v| *v < (1u64 << 63))
+                    .max()
+                    .unwrap_or(0)
+                    + 1,
+            )
+            .max(1);
+        if next >= (1u64 << 63) {
+            next = 1;
+        }
         for t in &mut self.tracks {
-            if t.rig
-                .binding
-                .as_ref()
-                .is_some_and(|b| b.parent_uid == t.rig.uid || !ids.contains(&b.parent_uid))
-            {
+            if t.rig.uid == 0 || t.rig.uid >= (1u64 << 63) || !used.insert(t.rig.uid) {
+                while existing.contains(&next) || used.contains(&next) {
+                    next = next.checked_add(1).unwrap_or(1).max(1);
+                }
+                t.rig.uid = next;
+                used.insert(next);
+                next += 1;
+            }
+        }
+        self.next_track_uid = next;
+        self.prune_links(&ambiguous);
+    }
+    fn prune_links(&mut self, ambiguous: &std::collections::HashSet<u64>) {
+        use crate::rig::ConstraintTarget;
+        let ids: std::collections::HashSet<_> = self
+            .tracks
+            .iter()
+            .filter(|t| t.actor.is_some())
+            .map(|t| t.rig.uid)
+            .collect();
+        for t in &mut self.tracks {
+            let uid = t.rig.uid;
+            let valid = |id: u64| id != uid && ids.contains(&id) && !ambiguous.contains(&id);
+            if t.rig.binding.as_ref().is_some_and(|b| !valid(b.parent_uid)) {
                 if let Some(b) = t.rig.binding.take() {
                     t.actor = Some(b.fallback);
                 }
             }
+            let target_valid = |v: &ConstraintTarget| match v {
+                ConstraintTarget::Actor { uid, .. } | ConstraintTarget::ActorBone { uid, .. } => {
+                    valid(*uid)
+                }
+                _ => true,
+            };
+            t.rig.look_at.retain(|c| target_valid(&c.target));
+            t.rig.ik.retain(|c| target_valid(&c.target));
+            t.rig.sanitize_constraints();
         }
     }
     pub fn remove_track(&mut self, i: usize) -> Option<Track> {
@@ -290,17 +385,10 @@ impl Project {
             return None;
         }
         let removed = self.tracks.remove(i);
-        for t in &mut self.tracks {
-            if t.rig
-                .binding
-                .as_ref()
-                .is_some_and(|b| b.parent_uid == removed.rig.uid)
-            {
-                if let Some(b) = t.rig.binding.take() {
-                    t.actor = Some(b.fallback);
-                }
-            }
-        }
+        self.next_track_uid = self
+            .next_track_uid
+            .max(removed.rig.uid.min((1u64 << 63) - 1).saturating_add(1));
+        self.prune_links(&std::collections::HashSet::new());
         Some(removed)
     }
     pub fn can_bind(&self, child: usize, parent: usize) -> bool {
@@ -359,8 +447,18 @@ impl Project {
     }
     pub fn add_actor(&mut self, a: &Asset, t: f32, transform: ActorTransform) -> usize {
         let i = self.tracks.len();
+        let mut name = a.name.clone();
+        let mut ordinal = 2;
+        while self
+            .tracks
+            .iter()
+            .any(|t| t.actor.is_some() && t.name == name)
+        {
+            name = format!("{} · {}", a.name, ordinal);
+            ordinal += 1;
+        }
         self.tracks.push(Track {
-            name: a.name.clone(),
+            name,
             kind: a.kind,
             key: a.key.clone(),
             relative: a.relative.clone(),
@@ -394,35 +492,88 @@ impl Project {
         });
         self.native_captures.push(data);
     }
-    pub fn key(&mut self, mut k: CameraKey) {
-        if !k.t.is_finite()
-            || !k
-                .position
+    /// Backward-compatible main-camera key entry point.
+    pub fn key(&mut self, k: CameraKey) {
+        self.key_camera(crate::camera_shots::MAIN_CAMERA, k);
+    }
+    pub fn camera_keys(&self, id: crate::camera_shots::CameraId) -> Option<&Vec<CameraKey>> {
+        if id == crate::camera_shots::MAIN_CAMERA {
+            Some(&self.camera)
+        } else {
+            self.director
+                .cameras
                 .iter()
-                .chain(k.forward.iter())
-                .all(|v| v.is_finite())
-        {
-            return;
+                .find(|c| c.id == id)
+                .map(|c| &c.keys)
         }
-        if let Some(old) = self.camera.iter().find(|x| (x.t - k.t).abs() <= 0.0001) {
+    }
+    pub fn camera_keys_mut(
+        &mut self,
+        id: crate::camera_shots::CameraId,
+    ) -> Option<&mut Vec<CameraKey>> {
+        if id == crate::camera_shots::MAIN_CAMERA {
+            Some(&mut self.camera)
+        } else {
+            self.director
+                .cameras
+                .iter_mut()
+                .find(|c| c.id == id)
+                .map(|c| &mut c.keys)
+        }
+    }
+    pub fn key_camera(&mut self, id: crate::camera_shots::CameraId, mut k: CameraKey) -> bool {
+        if !crate::camera_shots::valid_camera_key(&k) {
+            return false;
+        }
+        let Some(keys) = self.camera_keys_mut(id) else {
+            return false;
+        };
+        if let Some(old) = keys.iter().find(|x| (x.t - k.t).abs() <= 0.0001) {
             k.interpolation = old.interpolation;
         }
-        self.camera.retain(|x| (x.t - k.t).abs() > 0.0001);
-        self.camera.push(k);
-        self.camera.sort_by(|a, b| a.t.total_cmp(&b.t));
+        keys.retain(|x| (x.t - k.t).abs() > 0.0001);
+        keys.push(k);
+        keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+        true
+    }
+    pub fn sample_camera(&self, id: crate::camera_shots::CameraId, t: f32) -> Option<CameraKey> {
+        Self::sample_keys(self.camera_keys(id)?, t)
+    }
+    /// Both preview and export evaluate this same camera cut schedule.
+    pub fn directed_sample(&self, t: f32) -> Option<crate::camera_shots::DirectorSample> {
+        use crate::camera_shots::{DirectorSample, MAIN_CAMERA};
+        let id = self.director.camera_at(t);
+        if let Some(pose) = self.sample_camera(id, t) {
+            return Some(DirectorSample {
+                camera_id: id,
+                pose,
+                lens: self.director.lens(id)?,
+            });
+        }
+        Some(DirectorSample {
+            camera_id: MAIN_CAMERA,
+            pose: self.sample_camera(MAIN_CAMERA, t)?,
+            lens: self.director.main_lens.clean(),
+        })
     }
     pub fn sample(&self, t: f32) -> Option<CameraKey> {
-        let first = self.camera.first()?;
+        self.directed_sample(t).map(|s| s.pose)
+    }
+    fn sample_keys(keys: &[CameraKey], t: f32) -> Option<CameraKey> {
+        if !t.is_finite() {
+            return None;
+        }
+        let first = keys.first()?;
         if t <= first.t {
             return Some(first.clone());
         }
-        let last = self.camera.last()?;
+        let last = keys.last()?;
         if t >= last.t {
             return Some(last.clone());
         }
-        let i = self.camera.partition_point(|k| k.t <= t).saturating_sub(1);
-        let a = &self.camera[i];
-        let b = &self.camera[i + 1];
+        let i = keys.partition_point(|k| k.t <= t).saturating_sub(1);
+        let a = &keys[i];
+        let b = &keys[i + 1];
         let dt = (b.t - a.t).max(0.0001);
         let u = ((t - a.t) / dt).clamp(0., 1.);
         if a.interpolation == CameraInterpolation::Cut {
@@ -432,10 +583,9 @@ impl Project {
         }
         let prev = i
             .checked_sub(1)
-            .map(|j| &self.camera[j])
+            .map(|j| &keys[j])
             .filter(|k| k.interpolation == CameraInterpolation::Smooth);
-        let next = self
-            .camera
+        let next = keys
             .get(i + 2)
             .filter(|_| b.interpolation == CameraInterpolation::Smooth);
         // Weighted harmonic tangents keep the spline monotone and C1 through adjacent smooth keys.
@@ -514,6 +664,44 @@ impl Project {
             pitch.sin(),
             yaw.cos() * pitch.cos(),
         ];
+        // Preserve the animated optical roll from original RF2 cameras between
+        // keys as well. A held up-vector can twist the camera during a pan.
+        let basis = |yaw: f32, pitch: f32| {
+            (
+                [yaw.cos(), 0., -yaw.sin()],
+                [
+                    -yaw.sin() * pitch.sin(),
+                    pitch.cos(),
+                    -yaw.cos() * pitch.sin(),
+                ],
+            )
+        };
+        let roll_of = |k: &CameraKey| {
+            let Some(up) = k.up else {
+                return 0.;
+            };
+            let (y, p) = angles(k.forward);
+            let (r, u) = basis(y, p);
+            let x = (0..3).map(|j| up[j] * r[j]).sum::<f32>();
+            let y = (0..3).map(|j| up[j] * u[j]).sum::<f32>();
+            x.atan2(y)
+        };
+        let up = if a.up.is_some() || b.up.is_some() {
+            let roll0 = roll_of(a);
+            let raw_roll1 = roll_of(b);
+            let roll1 = roll0 + wrap(raw_roll1 - roll0);
+            let roll = sample_scalar(
+                roll0,
+                roll1,
+                prev.map(|k| roll0 + wrap(roll_of(k) - roll0)),
+                next.map(|k| roll1 + wrap(roll_of(k) - raw_roll1)),
+            );
+            let (r, v) = basis(yaw, pitch);
+            let (sn, cs) = roll.sin_cos();
+            Some(std::array::from_fn(|i| r[i] * sn + v[i] * cs))
+        } else {
+            None
+        };
         Some(CameraKey {
             t,
             position: p,
@@ -524,7 +712,7 @@ impl Project {
                 prev.map(|k| k.hfov_deg),
                 next.map(|k| k.hfov_deg),
             ),
-            up: a.up,
+            up,
             interpolation: a.interpolation,
         })
     }
@@ -533,6 +721,30 @@ impl Project {
         let tmp = p.with_extension("vfs.tmp");
         fs::write(&tmp, data)?;
         fs::rename(tmp, p)
+    }
+    /// Keep an exact previous recovery and do not replace a populated recovery
+    /// with a map-only empty workspace. The user's manually saved file is not touched.
+    pub fn save_recovery(&self, p: &Path) -> io::Result<bool> {
+        let has_content = |v: &Self| {
+            v.tracks
+                .iter()
+                .any(|t| !matches!(t.kind, Kind::Cell | Kind::Level))
+                || !v.camera.is_empty()
+                || !v.director.cameras.is_empty()
+        };
+        if p.is_file() {
+            if let Ok(old) = Self::load(p) {
+                if has_content(&old) && !has_content(self) {
+                    return Ok(false);
+                }
+            }
+            let previous = p.with_extension("previous.vfs.json");
+            let tmp = previous.with_extension("tmp");
+            fs::copy(p, &tmp)?;
+            fs::rename(tmp, previous)?;
+        }
+        self.save(p)?;
+        Ok(true)
     }
     pub fn load(p: &Path) -> io::Result<Self> {
         if fs::metadata(p)?.len() > 128 * 1024 * 1024 {
@@ -567,7 +779,8 @@ impl Project {
                 "Несовместимый проект",
             ));
         }
-        a.camera.sort_by(|a, b| a.t.total_cmp(&b.t));
+        crate::camera_shots::clean_camera_keys(&mut a.camera);
+        a.director.clean();
         for t in &mut a.tracks {
             for c in &mut t.rig.channels {
                 c.keys.retain(|k| k.t.is_finite() && k.edit.valid());
@@ -582,6 +795,32 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_never_replaces_authored_scene_with_blank_and_retains_previous() {
+        let dir = std::env::temp_dir().join(format!(
+            "vital-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("scene.autosave.vfs.json");
+        let mut p = Project::default();
+        p.key(cam(0., 0., 0., CameraInterpolation::Linear));
+        assert!(p.save_recovery(&path).unwrap());
+        let first = fs::read(&path).unwrap();
+        assert!(!Project::default().save_recovery(&path).unwrap());
+        assert_eq!(first, fs::read(&path).unwrap());
+        p.key(cam(1., 5., 0., CameraInterpolation::Linear));
+        assert!(p.save_recovery(&path).unwrap());
+        assert_eq!(
+            first,
+            fs::read(path.with_extension("previous.vfs.json")).unwrap()
+        );
+        assert_eq!(Project::load(&path).unwrap().camera.len(), 2);
+    }
     fn cam(t: f32, x: f32, yaw: f32, mode: CameraInterpolation) -> CameraKey {
         CameraKey {
             t,
@@ -591,6 +830,19 @@ mod tests {
             interpolation: mode,
             up: None,
         }
+    }
+    #[test]
+    fn animated_camera_roll_interpolates_in_camera_plane() {
+        let mut p = Project::default();
+        let mut a = cam(0., 0., 0., CameraInterpolation::Linear);
+        a.up = Some([0., 1., 0.]);
+        let mut b = cam(2., 0., 0., CameraInterpolation::Linear);
+        b.up = Some([1., 0., 0.]);
+        p.key(a);
+        p.key(b);
+        let u = p.sample(1.).unwrap().up.unwrap();
+        assert!((u[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((u[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
     }
     #[test]
     fn camera_modes_and_shortest_turn() {
@@ -750,6 +1002,10 @@ mod duration_tests {
             gain: 1.,
             fade_in: 0.,
             fade_out: 0.,
+            bus: Default::default(),
+            pan: 0.,
+            spatial: None,
+            spatial_curve: Default::default(),
         }
     }
 
@@ -809,5 +1065,77 @@ mod duration_tests {
         }
         p.set_duration(0.001).unwrap();
         assert_eq!(p.duration, 1. / 30.);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::rig::{ConstraintTarget, LookAt};
+    fn asset() -> Asset {
+        Asset {
+            kind: Kind::Model,
+            key: "rf2/actors/kir_cia.rf2".into(),
+            name: "Актёр".into(),
+            relative: Some("rf2/actors/kir_cia.rf2".into()),
+            size: 0,
+            clip: None,
+            details: vec![],
+        }
+    }
+    #[test]
+    fn distinct_instances_and_deleted_target_never_rebind() {
+        let mut p = Project::default();
+        let a = p.add_actor(&asset(), 0., Default::default());
+        let b = p.add_actor(&asset(), 0., Default::default());
+        let uid = p.tracks[b].rig.uid;
+        assert_ne!(p.tracks[a].rig.uid, uid);
+        assert_ne!(p.tracks[a].name, p.tracks[b].name);
+        p.tracks[a].rig.look_at.push(LookAt {
+            bone: 0,
+            name: "Head".into(),
+            target: ConstraintTarget::ActorBone {
+                uid,
+                bone: 0,
+                bone_name: "Head".into(),
+                offset: [0.; 3],
+            },
+            axis: [0., 0., 1.],
+            weight: 1.,
+            max_angle: 80.,
+        });
+        p.remove_track(b).unwrap();
+        assert!(p.tracks[a].rig.look_at.is_empty());
+        let c = p.add_actor(&asset(), 0., Default::default());
+        assert!(p.tracks[c].rig.uid > uid);
+        let json = serde_json::to_string(&p).unwrap();
+        let mut restored: Project = serde_json::from_str(&json).unwrap();
+        let u = restored.tracks[c].rig.uid;
+        restored.remove_track(c);
+        let next = restored.add_actor(&asset(), 0., Default::default());
+        assert!(restored.tracks[next].rig.uid > u);
+    }
+    #[test]
+    fn ambiguous_legacy_uid_does_not_link_wrong_actor() {
+        let mut p = Project::default();
+        p.add_actor(&asset(), 0., Default::default());
+        p.add_actor(&asset(), 0., Default::default());
+        p.add_actor(&asset(), 0., Default::default());
+        let duplicate = p.tracks[0].rig.uid;
+        p.tracks[1].rig.uid = duplicate;
+        p.tracks[2].rig.look_at.push(LookAt {
+            bone: 0,
+            name: "head".into(),
+            target: ConstraintTarget::Actor {
+                uid: duplicate,
+                offset: [0.; 3],
+            },
+            axis: [0., 0., 1.],
+            weight: 1.,
+            max_angle: 80.,
+        });
+        p.ensure_track_ids();
+        assert_ne!(p.tracks[0].rig.uid, p.tracks[1].rig.uid);
+        assert!(p.tracks[2].rig.look_at.is_empty());
     }
 }

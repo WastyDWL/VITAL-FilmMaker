@@ -309,7 +309,7 @@ struct Sid {
     kind: u8,
     side: u8,
 }
-fn section(d: &[u8], idx: usize) -> io::Result<Vec<(u32, usize, usize)>> {
+pub(crate) fn section(d: &[u8], idx: usize) -> io::Result<Vec<(u32, usize, usize)>> {
     let o = le32(d, 0x10 + idx * 8)? as usize;
     let n = le32(d, 0x14 + idx * 8)? as usize;
     if n > 200000
@@ -485,11 +485,70 @@ pub fn parse_model_parts(d: &[u8]) -> io::Result<Vec<ModelParts>> {
     Ok(out)
 }
 
+/// Native QRC section 11 record (model_id << 16 | 0xFFFE) contains a table
+/// of 49-byte Pascal strings, indexed by the exact original clip ID. Keep
+/// semantic names in Asset metadata; ClipInfo and serialized project IDs stay
+/// unchanged (no synthetic renumbering or guessed names).
+const SEMANTIC_PREFIX: &str = "QRC semantic: ";
+fn parse_semantic_table(data: &[u8]) -> Vec<Option<String>> {
+    if data.is_empty() || data.len() % 49 != 0 || data.len() / 49 > u16::MAX as usize {
+        return Vec::new();
+    }
+    data.chunks_exact(49)
+        .map(|row| {
+            let n = row[0] as usize;
+            if n == 0 || n >= 49 {
+                return None;
+            }
+            let text = cp(&row[1..=n]);
+            let text = text.trim_end_matches('\0').trim();
+            if text.is_empty() || text.chars().any(|c| c.is_control()) {
+                None
+            } else {
+                Some(text.to_owned())
+            }
+        })
+        .collect()
+}
+pub fn animation_semantic(asset: &Asset) -> Option<&str> {
+    (asset.kind == Kind::Animation).then_some(())?;
+    asset
+        .details
+        .iter()
+        .find_map(|s| s.strip_prefix(SEMANTIC_PREFIX))
+}
+/// Select the original facial-only speaking animation by native semantic name,
+/// never assume an arbitrary clip's numerical ID. Prefer the selected SID's
+/// model variant, and use only another variant with the exact same RF2 path.
+pub fn face_talk_clip(catalog: &Catalog, rf2: &str, model_id: Option<u32>) -> Option<ClipInfo> {
+    let rf2 = rf2.replace('\\', "/");
+    catalog
+        .assets
+        .iter()
+        .filter(|a| {
+            a.relative
+                .as_deref()
+                .is_some_and(|p| p.replace('\\', "/").eq_ignore_ascii_case(&rf2))
+        })
+        .filter(|a| {
+            animation_semantic(a).is_some_and(|name| name.eq_ignore_ascii_case("FACE_MOUSETALK"))
+        })
+        .filter_map(|a| a.clip.as_ref())
+        .filter(|clip| clip.fps > 0 && clip.first != clip.last)
+        .min_by_key(|clip| (Some(clip.model_id) != model_id, clip.model_id, clip.clip_id))
+        .cloned()
+}
 pub fn parse_animations(d: &[u8]) -> io::Result<Vec<Asset>> {
     if d.get(0..4) != Some(b"ZRes") {
         return Err(invalid("Не resource.qrc"));
     }
     let records = section(d, 11)?;
+    let mut semantics = HashMap::<u32, Vec<Option<String>>>::new();
+    for &(rid, o, sz) in &records {
+        if rid & 0xffff == 0xfffe {
+            semantics.insert(rid >> 16, parse_semantic_table(&d[o..o + sz]));
+        }
+    }
     let mut models = BTreeMap::<u32, (String, String, u32, u32)>::new();
     for &(rid, o, sz) in &records {
         if rid & 0xffff == 0xffff && sz >= 0x211 {
@@ -534,10 +593,18 @@ pub fn parse_animations(d: &[u8]) -> io::Result<Vec<Asset>> {
         };
         let relative = format!("rf2/{}", path.replace('\\', "/"));
         let title = if name.is_empty() { path } else { name };
-        assets.push(Asset {
+        let semantic = semantics
+            .get(&mid)
+            .and_then(|v| v.get(clip.clip_id as usize))
+            .and_then(Option::as_deref);
+        let mut asset = Asset {
             kind: Kind::Animation,
             key: format!("anim:{}:{}", mid, clip.clip_id),
-            name: format!("{} · #{}", title, clip.clip_id),
+            name: if let Some(label) = semantic {
+                format!("{title} · {label} · #{}", clip.clip_id)
+            } else {
+                format!("{title} · #{}", clip.clip_id)
+            },
             relative: safe_relative(&relative).then_some(relative),
             size: 0,
             details: vec![
@@ -549,7 +616,11 @@ pub fn parse_animations(d: &[u8]) -> io::Result<Vec<Asset>> {
                 format!("Sound ID: {}", clip.sound),
             ],
             clip: Some(clip),
-        });
+        };
+        if let Some(label) = semantic {
+            asset.details.insert(0, format!("{SEMANTIC_PREFIX}{label}"));
+        }
+        assets.push(asset);
     }
     Ok(assets)
 }
@@ -722,6 +793,43 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_qrc_semantic_slot() {
+        let mut table = vec![0u8; 49 * 320];
+        let name = b"FACE_MOUSETALK";
+        table[195 * 49] = name.len() as u8;
+        table[195 * 49 + 1..195 * 49 + 1 + name.len()].copy_from_slice(name);
+        let parsed = parse_semantic_table(&table);
+        assert_eq!(parsed.len(), 320);
+        assert_eq!(parsed[195].as_deref(), Some("FACE_MOUSETALK"));
+        assert_eq!(parsed[194], None);
+        assert!(parse_semantic_table(&table[..100]).is_empty());
+    }
+    #[test]
+    #[ignore = "requires original SDK resource.qrc"]
+    fn sdk_face_clip_semantic() {
+        let g = GameRoot::detect().unwrap();
+        let data = fs::read(g.0.join("resource.qrc")).unwrap();
+        let catalog = Catalog {
+            assets: parse_animations(&data).unwrap(),
+            ..Default::default()
+        };
+        let clip = face_talk_clip(&catalog, "rf2/actors/kir_cia.rf2", Some(124)).unwrap();
+        assert_eq!(clip.model_id, 124);
+        assert_eq!(clip.clip_id, 195);
+        assert_eq!((clip.first, clip.last, clip.fps), (12, 38, 25));
+        let girl = face_talk_clip(&catalog, "rf2/actors/kir_girl_1.rf2", Some(13)).unwrap();
+        assert_eq!(
+            (girl.model_id, girl.clip_id, girl.first, girl.last),
+            (13, 195, 165, 218)
+        );
+        assert_eq!(
+            face_talk_clip(&catalog, "rf2/actors/act_aztech.rf2", Some(147))
+                .unwrap()
+                .clip_id,
+            195
+        ); // semantic alone is not proof of mouth rig support
+    }
     #[test]
     fn game_root_requires_only_xenus_exe_in_any_directory() {
         let folder = std::env::temp_dir().join(format!(

@@ -21,3 +21,22 @@ pub mod environment;
 pub mod weather;
 
 pub mod sky_luminary;
+
+pub mod material_shader;
+
+pub mod grass;
+
+pub mod camera_shots;
+pub mod dialogue;
+pub mod editing;
+pub mod world_stream;
+
+pub mod native_shadow;
+
+pub mod native_water;
+
+pub mod cutscene_actor;
+
+pub mod wmv3;
+
+pub mod cutscene_smid;

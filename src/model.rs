@@ -253,6 +253,129 @@ fn model_part_headers(g: &GameRoot, path: &str, model_id: Option<u32>) -> Vec<Mo
         })
         .unwrap_or_default()
 }
+type FaceMat = [[f64; 4]; 4];
+fn face_matrix(m: [[f32; 4]; 4]) -> FaceMat {
+    m.map(|r| r.map(|v| v as f64))
+}
+fn face_mul(a: FaceMat, b: FaceMat) -> FaceMat {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| a[i][k] * b[k][j]).sum()))
+}
+fn face_inverse(m: FaceMat) -> Option<FaceMat> {
+    let a = m[0][0];
+    let b = m[0][1];
+    let c = m[0][2];
+    let d = m[1][0];
+    let e = m[1][1];
+    let f = m[1][2];
+    let g = m[2][0];
+    let h = m[2][1];
+    let i = m[2][2];
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if !det.is_finite() || det.abs() < 1e-9 {
+        return None;
+    }
+    let mut inv = [
+        [
+            (e * i - f * h) / det,
+            (c * h - b * i) / det,
+            (b * f - c * e) / det,
+            0.,
+        ],
+        [
+            (f * g - d * i) / det,
+            (a * i - c * g) / det,
+            (c * d - a * f) / det,
+            0.,
+        ],
+        [
+            (d * h - e * g) / det,
+            (b * g - a * h) / det,
+            (a * e - b * d) / det,
+            0.,
+        ],
+        [0., 0., 0., 1.],
+    ];
+    for j in 0..3 {
+        inv[3][j] = -(0..3).map(|k| m[3][k] * inv[k][j]).sum::<f64>();
+    }
+    inv.iter().flatten().all(|v| v.is_finite()).then_some(inv)
+}
+fn face_local(
+    world: &[[[f32; 4]; 4]],
+    info: &[(String, Option<usize>)],
+    bone: usize,
+) -> Option<FaceMat> {
+    let w = face_matrix(*world.get(bone)?);
+    let Some(parent) = info.get(bone)?.1 else {
+        return Some(w);
+    };
+    Some(face_mul(w, face_inverse(face_matrix(*world.get(parent)?))?))
+}
+fn face_rotation_xyz(e: [f32; 3]) -> FaceMat {
+    let (a, b) = (e[0] as f64).to_radians().sin_cos();
+    let (c, d) = (e[1] as f64).to_radians().sin_cos();
+    let (f, g) = (e[2] as f64).to_radians().sin_cos();
+    let rx = [
+        [1., 0., 0., 0.],
+        [0., b, a, 0.],
+        [0., -a, b, 0.],
+        [0., 0., 0., 1.],
+    ];
+    let ry = [
+        [d, 0., -c, 0.],
+        [0., 1., 0., 0.],
+        [c, 0., d, 0.],
+        [0., 0., 0., 1.],
+    ];
+    let rz = [
+        [g, f, 0., 0.],
+        [-f, g, 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., 0., 1.],
+    ];
+    face_mul(face_mul(rx, ry), rz)
+}
+fn native_face_delta(neutral: FaceMat, opened: FaceMat) -> Option<crate::rig::BoneEdit> {
+    // RF2 applies the artist Euler rotation as R * local, so the exact
+    // relative matrix is opened * inverse(neutral), not the reverse.
+    let d = face_mul(opened, face_inverse(neutral)?);
+    let y = (-d[0][2]).clamp(-1., 1.).asin();
+    let (x, z) = if y.cos().abs() > 1e-6 {
+        (d[1][2].atan2(d[2][2]), d[0][1].atan2(d[0][0]))
+    } else {
+        ((-d[2][1]).atan2(d[1][1]), 0.)
+    };
+    let rotation = [
+        x.to_degrees() as f32,
+        y.to_degrees() as f32,
+        z.to_degrees() as f32,
+    ];
+    let translation = std::array::from_fn(|k| (opened[3][k] - neutral[3][k]) as f32);
+    let edit = crate::rig::BoneEdit {
+        rotation,
+        translation,
+    };
+    if !edit.valid() {
+        return None;
+    }
+    // Refuse to invent an Euler representation for a malformed/scaled delta.
+    let actual = face_mul(face_rotation_xyz(rotation), neutral);
+    if (0..3).any(|j| (0..3).any(|k| (actual[j][k] - opened[j][k]).abs() > 0.005)) {
+        return None;
+    }
+    Some(edit)
+}
+
+/// Measured displacement in the decoded native frame-zero pose when testing a mouth-bone axis.
+/// This is a geometric calibration aid, not inferred phonetic animation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouthAxisPreview {
+    pub axis: u8,
+    pub degrees: f32,
+    pub moved_vertices: usize,
+    pub centroid_delta: [f32; 3],
+    pub max_displacement: f32,
+}
 pub struct ActorModel {
     pub source: ModelRef,
     pub mesh: MeshScene,
@@ -262,6 +385,23 @@ pub struct ActorModel {
     pub tape: Option<PoseTape>,
 }
 impl ActorModel {
+    /// Stock and exported native cutscene RF2 have an authored local origin.
+    /// Their PORT_ZERO compensation is already encoded by the scene transform.
+    /// Ground-normalizing the bind mesh here would add a second, incorrect
+    /// displacement (often the entire height of a character).
+    pub fn ground_offset(&self) -> f32 {
+        if self
+            .source
+            .rf2
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .starts_with("rf2/cutscenes/")
+        {
+            0.
+        } else {
+            -self.mesh.min[1]
+        }
+    }
     pub fn material_index(g: &GameRoot) -> HashMap<String, PathBuf> {
         let mut ix = HashMap::new();
         world::index_materials(&g.0, &g.0.join("materials"), &mut ix);
@@ -485,6 +625,7 @@ impl ActorModel {
             cells: 0,
             entities: vec![],
             grids: vec![],
+            detail_grids: vec![],
         };
         Ok(Self {
             source,
@@ -593,6 +734,295 @@ impl ActorModel {
             .iter()
             .any(|b| mapping.contains_key(&b.material.name.to_ascii_uppercase())))
     }
+    /// Counts actual skinned vertices with positive native RF2 influence on each
+    /// bone or its descendants. A vertex counts once per bone even when several
+    /// of its original blend weights reference descendants in the same subtree.
+    /// This disambiguates the duplicated GR_08_MOUTH names in the SDK actors.
+    pub fn bone_subtree_influence_counts(&self) -> Vec<usize> {
+        let Some(tape) = &self.tape else {
+            return Vec::new();
+        };
+        let info = tape.bone_info();
+        let mut counts = vec![0usize; info.len()];
+        let mut stamp = vec![0usize; info.len()];
+        let mut epoch = 0usize;
+        for v in self.skin.iter().flatten() {
+            epoch += 1;
+            for &(idx, w) in &v.weights {
+                if !w.is_finite() || w <= 0.0001 {
+                    continue;
+                }
+                let mut next = Some(idx);
+                while let Some(i) = next.filter(|i| *i < info.len()) {
+                    if stamp[i] == epoch {
+                        break;
+                    }
+                    stamp[i] = epoch;
+                    counts[i] += 1;
+                    next = info[i].1.filter(|parent| *parent < i);
+                }
+            }
+        }
+        counts
+    }
+
+    /// Probe signed local rotations against actual native skinning. The displacement
+    /// is measured in model metres in decoded frame zero (not raw bind axes). A negative centroid Y
+    /// may be a useful opening candidate but does not prove a good mouth shape.
+    /// The caller can display and confirm the six alternatives before baking.
+    pub fn mouth_axis_calibration(
+        &self,
+        bone: usize,
+        angle: f32,
+    ) -> io::Result<Vec<MouthAxisPreview>> {
+        let Some(tape) = &self.tape else {
+            return Err(bad("RF2 animation tape absent"));
+        };
+        let info = tape.bone_info();
+        let candidates =
+            crate::dialogue::mouth_candidates(&info, &self.bone_subtree_influence_counts());
+        if !candidates.iter().any(|c| c.bone == bone)
+            || !angle.is_finite()
+            || angle.abs() < 0.1
+            || angle.abs() > 45.0
+        {
+            return Err(bad("Unsupported mouth bone or calibration angle"));
+        }
+        let mut subtree = vec![false; info.len()];
+        subtree[bone] = true;
+        for i in bone + 1..info.len() {
+            subtree[i] = info[i]
+                .1
+                .is_some_and(|parent| parent < i && subtree[parent]);
+        }
+        let base_m = tape.evaluate(0, tape.frames() == 0, &[])?.0;
+        let base = self.skin_with_matrices(&base_m)?;
+        let mut result = Vec::with_capacity(6);
+        for axis in 0..3 {
+            for sign in [1.0, -1.0] {
+                let degrees = angle.abs() * sign;
+                let mut edits = vec![crate::rig::BoneEdit::default(); info.len()];
+                edits[bone].rotation[axis] = degrees;
+                let m = tape.evaluate(0, tape.frames() == 0, &edits)?.0;
+                let moved = self.skin_with_matrices(&m)?;
+                let mut count = 0usize;
+                let mut sum = [0.0f64; 3];
+                let mut weights = 0.0f64;
+                let mut max = 0.0f32;
+                for ((before, after), skin) in base.iter().zip(&moved).zip(&self.skin) {
+                    for ((a, b), sv) in before.iter().zip(after).zip(skin) {
+                        let amount = sv
+                            .weights
+                            .iter()
+                            .filter(|(i, w)| {
+                                w.is_finite()
+                                    && *w > 0.0001
+                                    && subtree.get(*i).copied().unwrap_or(false)
+                            })
+                            .map(|(_, w)| *w as f64)
+                            .sum::<f64>();
+                        if amount <= 0.0 {
+                            continue;
+                        }
+                        let delta =
+                            std::array::from_fn::<_, 3, _>(|k| b.position[k] - a.position[k]);
+                        let length = delta.iter().map(|d| d * d).sum::<f32>().sqrt();
+                        if !length.is_finite() {
+                            return Err(bad("Invalid calibrated vertex"));
+                        }
+                        if length > 0.00001 {
+                            count += 1;
+                        }
+                        max = max.max(length);
+                        for k in 0..3 {
+                            sum[k] += delta[k] as f64 * amount;
+                        }
+                        weights += amount;
+                    }
+                }
+                if weights > 0.0 {
+                    result.push(MouthAxisPreview {
+                        axis: axis as u8,
+                        degrees,
+                        moved_vertices: count,
+                        centroid_delta: sum.map(|v| (v / weights) as f32),
+                        max_displacement: max,
+                    });
+                }
+            }
+        }
+        // Downward model-space centroid first, then minimize horizontal displacement.
+        // Do not automatically bake an axis: the artist still confirms calibration.
+        result.sort_by(|a, b| {
+            a.centroid_delta[1]
+                .total_cmp(&b.centroid_delta[1])
+                .then_with(|| {
+                    (a.centroid_delta[0].abs() + a.centroid_delta[2].abs())
+                        .total_cmp(&(b.centroid_delta[0].abs() + b.centroid_delta[2].abs()))
+                })
+        });
+        Ok(result)
+    }
+
+    /// Extract one coherent native opening pose from a known semantic
+    /// FACE_MOUSETALK clip. All mouth bones are sampled from the same frame.
+    /// Measure each candidate's facial-only delta on the decoded actor frame
+    /// zero, not on facial clip staging body poses. The strongest composed
+    /// vertical deformation is a proxy, not a phoneme or independent bone max.
+    pub fn native_face(&self, clip: &ClipInfo) -> io::Result<crate::dialogue::NativeFace> {
+        use crate::dialogue::{mouth_candidates, NativeFace, NativeFaceBone};
+        let tape = self
+            .tape
+            .as_ref()
+            .ok_or_else(|| bad("RF2 animation tape absent"))?;
+        if clip.first >= tape.frames()
+            || clip.last >= tape.frames()
+            || clip.first == clip.last
+            || clip.first.abs_diff(clip.last) > 240
+        {
+            return Err(bad("Original facial clip has invalid frame range"));
+        }
+        let info = tape.bone_info();
+        let candidates = mouth_candidates(&info, &self.bone_subtree_influence_counts());
+        let jaw = candidates
+            .first()
+            .ok_or_else(|| bad("No weighted mouth/jaw bones on this original RF2"))?;
+        let mut mouth = vec![false; info.len()];
+        for b in &candidates {
+            mouth[b.bone] = true;
+        }
+        let mut face_subtree = mouth.clone();
+        let mut jaw_subtree = vec![false; info.len()];
+        jaw_subtree[jaw.bone] = true;
+        for i in 0..info.len() {
+            if let Some(p) = info[i].1.filter(|p| *p < i) {
+                let parent_face = face_subtree[p];
+                let parent_jaw = jaw_subtree[p];
+                face_subtree[i] |= parent_face;
+                jaw_subtree[i] |= parent_jaw;
+            }
+        }
+        let (_, neutral_world) = tape.evaluate(clip.first, false, &[])?;
+        let neutral_locals = candidates
+            .iter()
+            .map(|b| {
+                face_local(&neutral_world, &info, b.bone)
+                    .ok_or_else(|| bad("Invalid neutral mouth matrix"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let (base_skin, _) = tape.evaluate(0, false, &[])?;
+        let base_mesh = self.skin_with_matrices(&base_skin)?;
+        // Cache fractional membership of every face vertex once. Using
+        // actual native weights avoids counting unrelated skin/body geometry.
+        let membership: Vec<Vec<(f64, f64)>> = self
+            .skin
+            .iter()
+            .map(|batch| {
+                batch
+                    .iter()
+                    .map(|v| {
+                        let mut face = 0.;
+                        let mut jaw = 0.;
+                        for &(i, w) in &v.weights {
+                            if w.is_finite() && w > 0.0001 {
+                                if face_subtree.get(i).copied().unwrap_or(false) {
+                                    face += w as f64;
+                                }
+                                if jaw_subtree.get(i).copied().unwrap_or(false) {
+                                    jaw += w as f64;
+                                }
+                            }
+                        }
+                        (face, jaw)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut best: Option<(f32, u16, Vec<NativeFaceBone>)> = None;
+        let length = clip.first.abs_diff(clip.last);
+        let signed_step = if clip.last >= clip.first { 1i32 } else { -1i32 };
+        for offset in 1..=length {
+            let frame = (clip.first as i32 + offset as i32 * signed_step) as u16;
+            // The original FACE_ slot can use staging positions for every
+            // non-face bone. Only read the mouth's LOCAL deltas from it, and
+            // compose those onto frame zero of the real actor for evaluation.
+            let (_, world) = tape.evaluate(frame, false, &[])?;
+            let mut edits = vec![crate::rig::BoneEdit::default(); info.len()];
+            let mut bones = Vec::new();
+            for (bone, neutral) in candidates.iter().zip(&neutral_locals) {
+                let opened = face_local(&world, &info, bone.bone)
+                    .ok_or_else(|| bad("Invalid opening mouth matrix"))?;
+                let full_open = native_face_delta(*neutral, opened)
+                    .ok_or_else(|| bad("Original face delta cannot be represented safely"))?;
+                if full_open.rotation.iter().any(|a| a.abs() > 0.03)
+                    || full_open.translation.iter().any(|a| a.abs() > 0.00002)
+                {
+                    edits[bone.bone] = full_open;
+                    bones.push(NativeFaceBone {
+                        bone: bone.bone,
+                        name: bone.name.clone(),
+                        full_open,
+                    });
+                }
+            }
+            if bones.is_empty() {
+                continue;
+            }
+            let (skin, _) = tape.evaluate(0, false, &edits)?;
+            let mesh = self.skin_with_matrices(&skin)?;
+            let mut y_deltas = Vec::new();
+            let mut jaw_sum = 0.0f64;
+            let mut jaw_weight = 0.0f64;
+            for ((before, after), weights) in base_mesh.iter().zip(&mesh).zip(&membership) {
+                for ((a, b), &(face, jaw)) in before.iter().zip(after).zip(weights) {
+                    if face <= 0.0001 {
+                        continue;
+                    }
+                    // These are actual skinned positions with matching body/head.
+                    let dy = (b.position[1] - a.position[1]) as f64;
+                    if !dy.is_finite() {
+                        return Err(bad("Invalid native face displacement"));
+                    }
+                    y_deltas.push(dy as f32);
+                    jaw_sum += dy * jaw;
+                    jaw_weight += jaw;
+                }
+            }
+            if y_deltas.len() < 4 {
+                continue;
+            }
+            y_deltas.sort_by(f32::total_cmp);
+            let quantile = |p: f32| y_deltas[((y_deltas.len() - 1) as f32 * p).round() as usize];
+            let spread = quantile(0.9) - quantile(0.1);
+            let jaw_drop = if jaw_weight > 0.0 {
+                (-jaw_sum / jaw_weight).max(0.0) as f32
+            } else {
+                0.0
+            };
+            let score = spread + jaw_drop * 0.5;
+            if best.as_ref().is_none_or(|(old, _, _)| score > *old) {
+                best = Some((score, frame, bones));
+            }
+        }
+        let (opening_measure, open_frame, bones) = best
+            .filter(|(score, _, _)| score.is_finite() && *score >= 0.0005)
+            .ok_or_else(|| {
+                bad("Original face clip has no measurable composed mouth deformation")
+            })?;
+        let result = NativeFace {
+            model_id: clip.model_id,
+            clip_id: clip.clip_id,
+            neutral_frame: clip.first,
+            open_frame,
+            opening_measure,
+            bones,
+        };
+        if !result.valid(&info) {
+            return Err(bad("Original face opening pose unsupported"));
+        }
+        Ok(result)
+    }
+
     pub fn posed_vertices(&self, frame: u16) -> io::Result<Vec<Vec<Vertex>>> {
         let Some(tape) = &self.tape else {
             return Err(bad("RF2 animation tape absent"));
@@ -637,5 +1067,181 @@ impl ActorModel {
             out.push(v)
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod native_mouth_calibration_tests {
+    use super::*;
+    #[test]
+    fn native_delta_reconstructs_local_rotation_and_translation() {
+        let neutral = face_rotation_xyz([7., -4., 12.]);
+        let edit = crate::rig::BoneEdit {
+            rotation: [15., 6., -9.],
+            translation: [0.02, -0.01, 0.003],
+        };
+        let mut opened = face_mul(face_rotation_xyz(edit.rotation), neutral);
+        for k in 0..3 {
+            opened[3][k] = neutral[3][k] + edit.translation[k] as f64;
+        }
+        let got = native_face_delta(neutral, opened).unwrap();
+        for k in 0..3 {
+            assert!((got.rotation[k] - edit.rotation[k]).abs() < 0.0001);
+            assert!((got.translation[k] - edit.translation[k]).abs() < 0.0001);
+        }
+    }
+    #[test]
+    #[ignore = "requires original SDK RF2 + QRC"]
+    fn sdk_native_face_pose_reconstructs_and_keeps_body() {
+        let g = GameRoot::detect().expect("installed original SDK root");
+        let catalog = crate::asset::Catalog {
+            assets: crate::asset::parse_animations(&fs::read(g.0.join("resource.qrc")).unwrap())
+                .unwrap(),
+            ..Default::default()
+        };
+        let ix = ActorModel::material_index(&g);
+        for (file, mid) in [
+            ("rf2/actors/KIR_CIA.RF2", 124),
+            ("rf2/actors/KIR_GIRL_1.RF2", 13),
+            ("rf2/actors/KIR_OFFICIALSOLDIER.RF2", 95),
+        ] {
+            let clip = crate::asset::face_talk_clip(&catalog, file, Some(mid)).unwrap();
+            let model = ActorModel::load_indexed(
+                &g,
+                ModelRef {
+                    rf2: file.into(),
+                    skin: None,
+                    model_id: None,
+                },
+                &ix,
+            )
+            .unwrap();
+            let face = model.native_face(&clip).unwrap();
+            let tape = model.tape.as_ref().unwrap();
+            let info = tape.bone_info();
+            let mut edits = vec![crate::rig::BoneEdit::default(); info.len()];
+            let mut is_face = vec![false; info.len()];
+            for b in &face.bones {
+                edits[b.bone] = b.full_open;
+                is_face[b.bone] = true;
+            }
+            assert!(face.bones.len() >= 2, "{file}");
+            let neutral = tape.evaluate(face.neutral_frame, false, &[]).unwrap().1;
+            let opened = tape.evaluate(face.open_frame, false, &[]).unwrap().1;
+            let rebuilt = tape.evaluate(face.neutral_frame, false, &edits).unwrap().1;
+            let body_base = tape.evaluate(0, false, &[]).unwrap().1;
+            let body_composed = tape.evaluate(0, false, &edits).unwrap().1;
+            for i in 0..info.len() {
+                if is_face[i] {
+                    let a = face_local(&opened, &info, i).unwrap();
+                    let b = face_local(&rebuilt, &info, i).unwrap();
+                    assert!(
+                        (0..4).all(|j| (0..4).all(|k| (a[j][k] - b[j][k]).abs() < 0.006)),
+                        "{file}: local bone {i}"
+                    );
+                }
+            }
+            for i in 0..info.len() {
+                if let Some(parent) = info[i].1.filter(|p| *p < i) {
+                    let inherited = is_face[parent];
+                    is_face[i] |= inherited;
+                }
+                if !is_face[i] {
+                    assert_eq!(
+                        neutral[i], rebuilt[i],
+                        "{file}: unrelated staging body bone changed {i}"
+                    );
+                    assert_eq!(
+                        body_base[i], body_composed[i],
+                        "{file}: actor frame-zero body bone changed {i}"
+                    );
+                }
+            }
+            println!(
+                "{file}: native #{} frames {} -> {}, {} mouth bones, composed opening metric {:.4} m",
+                face.clip_id,
+                face.neutral_frame,
+                face.open_frame,
+                face.bones.len(),
+                face.opening_measure
+            );
+        }
+        let aztech = ActorModel::load_indexed(
+            &g,
+            ModelRef {
+                rf2: "rf2/actors/ACT_AZTECH.RF2".into(),
+                skin: None,
+                model_id: None,
+            },
+            &ix,
+        )
+        .unwrap();
+        let clip =
+            crate::asset::face_talk_clip(&catalog, "rf2/actors/act_aztech.rf2", Some(147)).unwrap();
+        assert!(
+            aztech.native_face(&clip).is_err(),
+            "semantic clip alone is not a mouth rig"
+        );
+    }
+    #[test]
+    #[ignore = "requires installed original SDK RF2 files"]
+    fn sdk_mouth_calibration() {
+        let g = GameRoot::detect().expect("installed SDK root");
+        let ix = ActorModel::material_index(&g);
+        for (file, expected, expected_count) in [
+            ("rf2/actors/KIR_HERO.RF2", 16usize, 390usize),
+            ("rf2/actors/KIR_GIRL_1.RF2", 39, 135),
+            ("rf2/actors/KIR_CIA.RF2", 7, 159),
+        ] {
+            let model = ActorModel::load_indexed(
+                &g,
+                ModelRef {
+                    rf2: file.into(),
+                    skin: None,
+                    model_id: None,
+                },
+                &ix,
+            )
+            .unwrap();
+            let info = model.tape.as_ref().unwrap().bone_info();
+            let counts = model.bone_subtree_influence_counts();
+            let candidates = crate::dialogue::mouth_candidates(&info, &counts);
+            let jaw = candidates.first().expect("weighted native mouth");
+            // SDK exact records; some retail revisions have different mesh topology.
+            if g.0.to_string_lossy().to_ascii_lowercase().contains("sdk") {
+                assert_eq!(jaw.bone, expected, "{file}");
+                assert_eq!(jaw.influenced_vertices, expected_count, "{file}");
+            }
+            let probes = model.mouth_axis_calibration(jaw.bone, 18.).unwrap();
+            assert_eq!(probes.len(), 6);
+            assert!(
+                probes
+                    .iter()
+                    .any(|p| p.moved_vertices > 0 && p.max_displacement > 0.001),
+                "{file}"
+            );
+            assert!(probes
+                .iter()
+                .all(|p| p.moved_vertices <= jaw.influenced_vertices));
+            println!(
+                "{file}: jaw {} {} weighted vertices, actual axis probes {:?}",
+                jaw.bone, jaw.influenced_vertices, probes
+            );
+        }
+        let aztech = ActorModel::load_indexed(
+            &g,
+            ModelRef {
+                rf2: "rf2/actors/ACT_AZTECH.RF2".into(),
+                skin: None,
+                model_id: None,
+            },
+            &ix,
+        )
+        .unwrap();
+        let info = aztech.tape.as_ref().unwrap().bone_info();
+        assert!(
+            crate::dialogue::mouth_candidates(&info, &aztech.bone_subtree_influence_counts())
+                .is_empty()
+        );
     }
 }

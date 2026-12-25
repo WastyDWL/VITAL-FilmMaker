@@ -12,17 +12,66 @@ const FILTER: usize = 902;
 pub(super) struct ClipRow {
     pub asset: usize,
     pub clip: ClipInfo,
+    pub semantic: Option<String>,
 }
 impl ClipRow {
-    fn label(&self) -> String {
+    fn is_face(&self) -> bool {
+        self.semantic
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_uppercase().starts_with("FACE_"))
+    }
+    fn caption(&self) -> String {
+        if let Some(name) = &self.semantic {
+            format!("#{:03}  {}", self.clip.clip_id, name)
+        } else {
+            format!("#{:03}  QRC", self.clip.clip_id)
+        }
+    }
+    fn timing(&self) -> String {
         format!(
-            "#{:03}  |  {}–{}  |  {:.2} с  |  {} FPS",
-            self.clip.clip_id,
+            "{}–{}  ·  {:.2} с  ·  {} FPS",
             self.clip.first,
             self.clip.last,
             self.clip.duration(),
             self.clip.fps
         )
+    }
+    fn matches_query(&self, query: &str) -> bool {
+        let q = query.to_lowercase();
+        let aliases = if self
+            .semantic
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("FACE_MOUSETALK"))
+        {
+            "лицо мимика рот губы губ челюсть челюсти речь реплика диалог lip sync mouth jaw"
+        } else if self
+            .semantic
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("FACE_EYES"))
+        {
+            "лицо мимика глаза взгляд eyes"
+        } else if self
+            .semantic
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("FACE_EYELID"))
+        {
+            "лицо мимика веки моргание blink"
+        } else if self.is_face() {
+            "лицо мимика face"
+        } else if self
+            .semantic
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_uppercase().contains("TALK"))
+        {
+            "диалог речь разговор talk"
+        } else {
+            ""
+        };
+        let haystack = format!("{} {}", self.label().to_lowercase(), aliases);
+        q.split_whitespace().all(|word| haystack.contains(word))
+    }
+    fn label(&self) -> String {
+        format!("{}  |  {}", self.caption(), self.timing())
     }
 }
 pub(super) fn model_clips(
@@ -51,6 +100,7 @@ pub(super) fn model_clips(
             Some(ClipRow {
                 asset,
                 clip: c.clone(),
+                semantic: vital_filmmaker::asset::animation_semantic(a).map(str::to_owned),
             })
         })
         .collect();
@@ -74,6 +124,7 @@ struct Geometry {
     view: RECT,
     list: RECT,
     search: RECT,
+    groups: [RECT; 2],
     side: RECT,
     scrub: RECT,
     buttons: [RECT; 6],
@@ -85,11 +136,16 @@ fn geometry(w: i32, h: i32) -> Geometry {
     let view = r(12, 60, vw, vh);
     let side = r(view.right + 8, 60, side - 4, vh);
     let search = r(side.left + 8, 98, side.right - side.left - 16, 27);
+    let group_width = (side.right - side.left - 22) / 2;
+    let groups = [
+        r(side.left + 8, 130, group_width, 26),
+        r(side.left + 14 + group_width, 130, group_width, 26),
+    ];
     let list = r(
         side.left + 8,
-        132,
+        162,
         side.right - side.left - 16,
-        (side.bottom - 140).max(40),
+        (side.bottom - 170).max(40),
     );
     let scrub = r(12, h - 88, w - 24, 24);
     let widths = [108, 73, 73, 103, 143, 190];
@@ -105,6 +161,7 @@ fn geometry(w: i32, h: i32) -> Geometry {
         view,
         list,
         search,
+        groups,
         side,
         scrub,
         buttons,
@@ -124,6 +181,7 @@ struct Preview {
     details: String,
     clips: Vec<ClipRow>,
     filtered: Vec<usize>,
+    face_only: bool,
     selected: Option<usize>,
     add: Option<usize>,
     apply: bool,
@@ -164,7 +222,7 @@ impl Preview {
             .iter()
             .enumerate()
             .filter_map(|(i, c)| {
-                (q.is_empty() || c.label().to_lowercase().contains(&q)).then_some(i)
+                ((!self.face_only || c.is_face()) && c.matches_query(&q)).then_some(i)
             })
             .collect();
         SendMessageW(self.list, LB_RESETCONTENT, 0, 0);
@@ -265,22 +323,26 @@ impl Preview {
             ),
             &format!("Родные клипы · {}", self.clips.len()),
         );
-        if self.filtered.is_empty() {
-            clipped(
+        let face_count = self.clips.iter().filter(|c| c.is_face()).count();
+        let groups = [
+            format!("Все ({})", self.clips.len()),
+            format!("Лицо ({face_count})"),
+        ];
+        for i in 0..2 {
+            let active = self.face_only == (i == 1);
+            rounded(
                 dc,
-                self.small,
-                SOFT,
-                r(
-                    l.side.left + 10,
-                    l.side.top + 81,
-                    l.side.right - l.side.left - 20,
-                    25,
-                ),
-                if self.clips.is_empty() {
-                    "Нет родных QRC-клипов"
-                } else {
-                    "Ничего не найдено"
-                },
+                l.groups[i],
+                if active { SELECTED } else { CARD },
+                if active { ACC } else { LINE },
+                6,
+            );
+            centered(
+                dc,
+                self.font,
+                if active { ACC } else { FG },
+                l.groups[i],
+                &groups[i],
             );
         }
         let info = if let Some(e) = &self.error {
@@ -293,7 +355,8 @@ impl Preview {
                 c.clip.first.saturating_sub(frame_idx).max(c.clip.last)
             };
             format!(
-                "Кадр {}   •   {:.2} / {:.2} с   •   {} FPS",
+                "{}   •   Кадр {}   •   {:.2} / {:.2} с   •   {} FPS",
+                c.semantic.as_deref().unwrap_or("QRC"),
                 frame,
                 self.t,
                 c.clip.duration(),
@@ -496,25 +559,39 @@ unsafe extern "system" fn proc_preview(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     );
                 }
                 if item.itemID != u32::MAX {
-                    let label = a
+                    if let Some(c) = a
                         .filtered
                         .get(item.itemID as usize)
                         .and_then(|i| a.clips.get(*i))
-                        .map(|c| c.label())
-                        .unwrap_or_else(|| {
-                            if a.clips.is_empty() {
-                                "Нет родных QRC-клипов".into()
-                            } else {
-                                "Ничего не найдено".into()
-                            }
-                        });
-                    clipped(
-                        item.hDC,
-                        a.font,
-                        if selected { ACC } else { FG },
-                        r(b.left + 9, b.top, b.right - b.left - 14, b.bottom - b.top),
-                        &label,
-                    );
+                    {
+                        clipped(
+                            item.hDC,
+                            a.font,
+                            if selected { ACC } else { FG },
+                            r(b.left + 9, b.top + 1, b.right - b.left - 14, 18),
+                            &c.caption(),
+                        );
+                        clipped(
+                            item.hDC,
+                            a.small,
+                            if c.is_face() { ACC } else { SOFT },
+                            r(b.left + 9, b.top + 19, b.right - b.left - 14, 17),
+                            &c.timing(),
+                        );
+                    } else {
+                        let label = if a.clips.is_empty() {
+                            "Нет родных QRC-клипов"
+                        } else {
+                            "Ничего не найдено"
+                        };
+                        clipped(
+                            item.hDC,
+                            a.font,
+                            SOFT,
+                            r(b.left + 9, b.top, b.right - b.left - 14, b.bottom - b.top),
+                            label,
+                        );
+                    }
                 }
                 return 1;
             }
@@ -587,7 +664,10 @@ unsafe extern "system" fn proc_preview(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             let x = lp as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
             let l = geometry(a.width, a.height);
-            if hit(l.scrub, x, y) {
+            if let Some(i) = l.groups.iter().position(|g| hit(*g, x, y)) {
+                a.face_only = i == 1;
+                a.refresh();
+            } else if hit(l.scrub, x, y) {
                 a.scrubbing = true;
                 SetCapture(hwnd);
                 let f = (x - l.scrub.left) as f32 / (l.scrub.right - l.scrub.left).max(1) as f32;
@@ -752,6 +832,7 @@ pub(super) unsafe fn open(
         cells: 0,
         entities: vec![],
         grids: vec![],
+        detail_grids: vec![],
     };
     let mut renderer = match Renderer::new(
         DxHwnd(view),
@@ -804,6 +885,7 @@ pub(super) unsafe fn open(
         details,
         clips,
         filtered: vec![],
+        face_only: false,
         selected: None,
         add,
         apply,
@@ -822,12 +904,12 @@ pub(super) unsafe fn open(
         SendMessageW(c, WM_SETFONT, a.font as usize, 1);
         SetWindowTheme(c, w("DarkMode_Explorer").as_ptr(), null());
     }
-    SendMessageW(list, LB_SETITEMHEIGHT, 0, 23);
+    SendMessageW(list, LB_SETITEMHEIGHT, 0, 38);
     SendMessageW(
         search,
         EM_SETCUEBANNER,
         1,
-        w("Поиск по номеру клипа...").as_ptr() as isize,
+        w("Имя, номер или лицо…").as_ptr() as isize,
     );
     if let Some(i) = initial.and_then(|id| a.clips.iter().position(|c| c.asset == id)) {
         a.select(i, true);
@@ -854,12 +936,43 @@ pub(super) unsafe fn open(
 mod tests {
     use super::*;
     #[test]
+    fn native_semantic_label_and_face_search() {
+        let native = ClipRow {
+            asset: 9,
+            clip: ClipInfo {
+                model_id: 124,
+                clip_id: 195,
+                first: 12,
+                last: 38,
+                fps: 25,
+                class: 2,
+                parts: 0,
+                sound: 0,
+            },
+            semantic: Some("FACE_MOUSETALK".into()),
+        };
+        assert_eq!(native.caption(), "#195  FACE_MOUSETALK");
+        assert!(native.is_face());
+        assert!(native.matches_query("лицо рот"));
+        assert!(native.matches_query("#195 mouth"));
+        assert!(native.matches_query("face_mousetalk 25 fps"));
+        assert!(!native.matches_query("глаза"));
+        assert!(!native.matches_query("ходьба"));
+        let idle = ClipRow {
+            semantic: Some("AB_STAYA".into()),
+            ..native.clone()
+        };
+        assert!(!idle.is_face());
+    }
+    #[test]
     fn preview_layout_leaves_room_for_model_and_controls() {
         for (w, h) in [(740, 420), (980, 650), (1600, 900)] {
             let g = geometry(w, h);
             assert!(g.view.right < g.side.left);
             assert!(g.view.bottom + 25 < g.scrub.top);
-            assert!(g.search.bottom < g.list.top);
+            assert!(g.search.bottom < g.groups[0].top);
+            assert!(g.groups[0].right < g.groups[1].left);
+            assert!(g.groups[1].bottom < g.list.top);
             assert!(g.list.bottom < g.side.bottom);
             assert!(g.scrub.bottom < g.buttons[0].top);
             assert!(g.buttons.last().unwrap().right <= w - 12);

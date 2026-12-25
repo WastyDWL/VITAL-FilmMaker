@@ -214,3 +214,31 @@ mod tests {
         assert_eq!(state(23 * 60, 6, 6, 0., 0).unwrap().brightness, 0.);
     }
 }
+
+/// Original sun direction from the native path endpoints (centimetres, relative to camera).
+pub fn sun_direction(minute: u16, a: u8, b: u8, blend: f32) -> Option<([f32; 3], f32)> {
+    let s = state(minute, a, b, blend, 0).ok()?;
+    if s.moon.is_some() || s.brightness <= 0. {
+        return None;
+    }
+    let row = (s.row + 72.).clamp(0., 440.);
+    let k = row / 440.;
+    let mut v = [
+        279011. * (1. - k) + 427147. * k,
+        -535100. * (1. - k) + 220686. * k,
+        295756. * (1. - k) + 440552. * k,
+    ];
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm < 1e-4 {
+        return None;
+    }
+    for x in &mut v {
+        *x /= norm;
+    }
+    let fade = (1. - (row - 260.).max(0.) / 30.).clamp(0., 1.);
+    let strength = s.brightness * fade;
+    if strength <= 0.01 {
+        return None;
+    }
+    Some((v, strength))
+}

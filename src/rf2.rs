@@ -1,6 +1,9 @@
 //! Bounded Rust reader for the original RF2 skeleton and camera ports.
 //! Based on bp-lua's documented format (rf2-format.md); no asset conversion.
-use crate::{project::CameraKey, rig::BoneEdit};
+use crate::{
+    project::CameraKey,
+    rig::{anatomical_kind, BoneEdit, ConstraintTarget, LimbKind, LookAt, PoseSample, TwoBoneIk},
+};
 use std::io;
 type M = [[f64; 4]; 4];
 fn bad(s: &str) -> io::Error {
@@ -264,12 +267,52 @@ impl Skeleton {
         self.edited_pose(f, false, &[])
     }
     fn edited_pose(&self, f: usize, rest: bool, edits: &[BoneEdit]) -> io::Result<Vec<M>> {
+        self.sampled_pose(PoseSample::frame(f as u16), rest, edits)
+    }
+    fn sampled_pose(
+        &self,
+        sample: PoseSample,
+        rest: bool,
+        edits: &[BoneEdit],
+    ) -> io::Result<Vec<M>> {
         let mut out = Vec::with_capacity(self.bones.len());
+        let read = |b: &Bone, f: f32| -> io::Result<([f64; 4], [f64; 3])> {
+            if !f.is_finite() || f < 0. || f > (self.frames.saturating_sub(1)) as f32 {
+                return Err(bad("RF2 sample frame outside tape"));
+            }
+            let lo = f.floor() as usize;
+            let hi = (lo + 1).min(self.frames.saturating_sub(1) as usize);
+            let u = (f - f.floor()) as f64;
+            let q0 = b.rotation.quat(lo)?;
+            let p0 = b.position.pos(lo)?;
+            if u == 0. || hi == lo {
+                return Ok((q0, p0));
+            }
+            let q = slerp(q0, b.rotation.quat(hi)?, u);
+            let p1 = b.position.pos(hi)?;
+            Ok((q, std::array::from_fn(|k| p0[k] + (p1[k] - p0[k]) * u)))
+        };
         for (i, b) in self.bones.iter().enumerate() {
             let mut local = if rest {
                 b.bind
             } else {
-                mul(mat(b.rotation.quat(f)?, b.position.pos(f)?), b.bind)
+                let (mut q, mut p) = read(b, sample.frame)?;
+                if let Some(previous) = sample.previous {
+                    let (old_q, old_p) = read(b, previous)?;
+                    let u = if sample.weight.is_finite() {
+                        sample.weight.clamp(0., 1.) as f64
+                    } else {
+                        1.
+                    };
+                    if u == 0. {
+                        q = old_q;
+                        p = old_p;
+                    } else if u < 1. {
+                        q = slerp(old_q, q, u);
+                        p = std::array::from_fn(|k| old_p[k] + (p[k] - old_p[k]) * u);
+                    }
+                }
+                mul(mat(q, p), b.bind)
             };
             if let Some(e) = edits.get(i).filter(|e| **e != BoneEdit::default()) {
                 let axis = |a: usize, v: f32| -> M {
@@ -313,11 +356,289 @@ impl Skeleton {
         Ok(out)
     }
 }
+type V = [f64; 3];
+fn add(a: V, b: V) -> V {
+    std::array::from_fn(|i| a[i] + b[i])
+}
+fn sub(a: V, b: V) -> V {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+fn scale(a: V, s: f64) -> V {
+    a.map(|v| v * s)
+}
+fn dot(a: V, b: V) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+fn cross(a: V, b: V) -> V {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm(a: V) -> f64 {
+    dot(a, a).sqrt()
+}
+fn unit(a: V) -> Option<V> {
+    let len = norm(a);
+    (len.is_finite() && len > 1e-8).then(|| scale(a, 1. / len))
+}
+fn position(m: M) -> V {
+    [m[3][0], m[3][1], m[3][2]]
+}
+fn direction(v: V, m: M) -> V {
+    std::array::from_fn(|k| (0..3).map(|j| v[j] * m[j][k]).sum())
+}
+fn point(t: &ConstraintTarget) -> Option<V> {
+    match t {
+        ConstraintTarget::Point(v) if v.iter().all(|x| x.is_finite() && x.abs() < 100000.) => {
+            Some(v.map(|x| x as f64 * 100.))
+        }
+        _ => None,
+    }
+}
+fn perpendicular(v: V) -> V {
+    let i = (0..3)
+        .min_by(|&a, &b| v[a].abs().total_cmp(&v[b].abs()))
+        .unwrap_or(0);
+    let mut basis = [0.; 3];
+    basis[i] = 1.;
+    unit(cross(v, basis)).unwrap_or([1., 0., 0.])
+}
+/// Rotation mapping native model-space vector `from` to `to`, row-vector convention.
+fn rotation_between(from: V, to: V, weight: f64, limit: f64) -> Option<M> {
+    let a = unit(from)?;
+    let b = unit(to)?;
+    if !weight.is_finite() || weight <= 0. || !limit.is_finite() || limit <= 0. {
+        return None;
+    }
+    let angle = dot(a, b).clamp(-1., 1.).acos();
+    let angle = angle.min(limit) * weight.clamp(0., 1.);
+    if angle < 1e-8 {
+        return None;
+    }
+    let axis = unit(cross(a, b)).unwrap_or_else(|| perpendicular(a));
+    let (sn, cs) = (angle * 0.5).sin_cos();
+    let q = [axis[0] * sn, axis[1] * sn, axis[2] * sn, cs];
+    let m = mat(q, [0.; 3]);
+    Some(std::array::from_fn(|i| std::array::from_fn(|j| m[j][i])))
+}
+/// World-space pivot transform for one native hierarchy subtree. Bone lengths and skin matrices
+/// are preserved because this is rigid, unlike interpolation of final skinning matrices.
+fn rotate_subtree(pose: &mut [M], parents: &[Option<usize>], id: usize, r: M) {
+    let pivot = position(pose[id]);
+    let mut change = r;
+    let delta = sub(pivot, direction(pivot, r));
+    change[3][..3].copy_from_slice(&delta);
+    let mut selected = vec![false; pose.len()];
+    selected[id] = true;
+    for i in id..pose.len() {
+        if i != id {
+            selected[i] = parents[i].is_some_and(|p| selected[p]);
+        }
+        if selected[i] {
+            pose[i] = mul(pose[i], change);
+        }
+    }
+}
+fn aim(
+    pose: &mut [M],
+    parents: &[Option<usize>],
+    id: usize,
+    axis: V,
+    target: V,
+    weight: f64,
+    limit: f64,
+) {
+    let p = position(pose[id]);
+    let current = direction(axis, pose[id]);
+    if let Some(r) = rotation_between(current, sub(target, p), weight, limit) {
+        rotate_subtree(pose, parents, id, r);
+    }
+}
+fn basis(m: M) -> Option<M> {
+    let x = unit([m[0][0], m[0][1], m[0][2]])?;
+    let b = [m[1][0], m[1][1], m[1][2]];
+    let y = unit(sub(b, scale(x, dot(b, x))))?;
+    let z = unit(cross(x, y))?;
+    if dot(z, [m[2][0], m[2][1], m[2][2]]) <= 0. {
+        return None;
+    }
+    Some([
+        [x[0], x[1], x[2], 0.],
+        [y[0], y[1], y[2], 0.],
+        [z[0], z[1], z[2], 0.],
+        [0., 0., 0., 1.],
+    ])
+}
+fn transpose(m: M) -> M {
+    std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
+}
+/// Inverse of native `mat` quaternion rotation. Basis passed here is orthonormal.
+fn matrix_quat(m: M) -> [f64; 4] {
+    let r = m;
+    let trace = r[0][0] + r[1][1] + r[2][2];
+    if trace > 0. {
+        let s = (trace + 1.).sqrt() * 2.;
+        [
+            (r[2][1] - r[1][2]) / s,
+            (r[0][2] - r[2][0]) / s,
+            (r[1][0] - r[0][1]) / s,
+            s * 0.25,
+        ]
+    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+        let s = (1. + r[0][0] - r[1][1] - r[2][2]).max(0.).sqrt() * 2.;
+        [
+            s * 0.25,
+            (r[0][1] + r[1][0]) / s,
+            (r[0][2] + r[2][0]) / s,
+            (r[2][1] - r[1][2]) / s,
+        ]
+    } else if r[1][1] > r[2][2] {
+        let s = (1. + r[1][1] - r[0][0] - r[2][2]).max(0.).sqrt() * 2.;
+        [
+            (r[0][1] + r[1][0]) / s,
+            s * 0.25,
+            (r[1][2] + r[2][1]) / s,
+            (r[0][2] - r[2][0]) / s,
+        ]
+    } else {
+        let s = (1. + r[2][2] - r[0][0] - r[1][1]).max(0.).sqrt() * 2.;
+        [
+            (r[0][2] + r[2][0]) / s,
+            (r[1][2] + r[2][1]) / s,
+            s * 0.25,
+            (r[1][0] - r[0][1]) / s,
+        ]
+    }
+}
+fn oriented_end(
+    pose: &mut [M],
+    parents: &[Option<usize>],
+    end: usize,
+    native: M,
+    locked: Option<[[f32; 3]; 3]>,
+    weight: f64,
+) {
+    let (Some(current), Some(original)) = (basis(pose[end]), basis(native)) else {
+        return;
+    };
+    let goal = locked
+        .and_then(|rows| {
+            basis(std::array::from_fn(|i| {
+                std::array::from_fn(|j| {
+                    if i < 3 && j < 3 {
+                        rows[i][j] as f64
+                    } else if i == 3 && j == 3 {
+                        1.
+                    } else {
+                        0.
+                    }
+                })
+            }))
+        })
+        .map(|desired| {
+            let delta = mul(transpose(original), desired);
+            let q = slerp([0., 0., 0., 1.], matrix_quat(delta), weight.clamp(0., 1.));
+            mul(original, mat(q, [0.; 3]))
+        })
+        .unwrap_or(original);
+    // Undo positional solver's wrist/ankle twist, preserving original orientation unless
+    // explicitly locked. A pinned basis blends with the *current* native basis by weight.
+    let delta = mul(transpose(current), goal);
+    rotate_subtree(pose, parents, end, delta);
+}
+fn project_plane(v: V, axis: V) -> V {
+    sub(v, scale(axis, dot(v, axis)))
+}
+fn mix_side(a: V, b: V, axis: V, weight: f64) -> V {
+    // Angular interpolation in the plane. Linear lerp is unstable at antipodal poles.
+    let angle = dot(axis, cross(a, b)).atan2(dot(a, b).clamp(-1., 1.));
+    let (sn, cs) = (angle * weight.clamp(0., 1.)).sin_cos();
+    unit(add(scale(a, cs), scale(cross(axis, a), sn))).unwrap_or(a)
+}
+/// Analytic anatomical two-segment IK in original model space. Native bone lengths are never
+/// stretched; elbows/knees use captured pole or anatomical fallback rather than changing sides
+/// near straight poses. Pin weights blend both endpoint and bend plane, plus wrist/ankle basis.
+fn solve_two(
+    pose: &mut [M],
+    parents: &[Option<usize>],
+    ids: [usize; 3],
+    target: V,
+    pole: Option<V>,
+    orientation: Option<[[f32; 3]; 3]>,
+    weight: f64,
+    kind: LimbKind,
+) {
+    if !weight.is_finite() || weight <= 0. {
+        return;
+    }
+    let weight = weight.clamp(0., 1.);
+    let [a, b, c] = ids;
+    let saved_end = pose[c];
+    let root = position(pose[a]);
+    let mid = position(pose[b]);
+    let tip = position(pose[c]);
+    let l = norm(sub(mid, root));
+    let m = norm(sub(tip, mid));
+    if !l.is_finite() || !m.is_finite() || l < 1e-5 || m < 1e-5 {
+        return;
+    }
+    let total = l + m;
+    let target = add(tip, scale(sub(target, tip), weight));
+    let ray = sub(target, root);
+    let Some(axis) = unit(ray)
+        .or_else(|| unit(sub(tip, root)))
+        .or_else(|| unit(sub(mid, root)))
+    else {
+        return;
+    };
+    let native_d = norm(sub(tip, root));
+    // Prevent new extreme fold-back: a normal human joint has roughly 155 degrees max flexion.
+    // Preserve native animation if it was already folded further, or exactly straight.
+    let fold = (l * l + m * m + 2. * l * m * (155_f64.to_radians()).cos())
+        .max(0.)
+        .sqrt();
+    let min_d = fold.min(native_d).max((l - m).abs() + 1e-6);
+    let max_d = (total - 1e-6).max(native_d.min(total)).max(min_d);
+    let d = norm(ray).clamp(min_d, max_d);
+    let native_bend = project_plane(sub(mid, root), axis);
+    let preferred = project_plane(kind.fallback().map(|x| x as f64), axis);
+    let pole_side = pole
+        .map(|p| project_plane(sub(p, root), axis))
+        .filter(|v| norm(*v) > total * 0.015)
+        .and_then(unit);
+    let default_side = unit(preferred)
+        .or(pole_side)
+        .or_else(|| unit(native_bend))
+        .unwrap_or_else(|| perpendicular(axis));
+    // SDK idle/step frames really contain bent-side magnitudes < 1mm. Their tiny numerical
+    // sign has no anatomical meaning; use the pre-captured stable pole or native fallback.
+    let native_side = if norm(native_bend) > total * 0.035 {
+        unit(native_bend).unwrap_or(default_side)
+    } else {
+        pole_side.unwrap_or(default_side)
+    };
+    let side = mix_side(native_side, pole_side.unwrap_or(native_side), axis, weight);
+    let x = (l * l - m * m + d * d) / (2. * d);
+    let h = (l * l - x * x).max(0.).sqrt();
+    let elbow = add(root, add(scale(axis, x), scale(side, h)));
+    let end = add(root, scale(axis, d));
+    if let Some(r) = rotation_between(sub(mid, root), sub(elbow, root), 1., std::f64::consts::PI) {
+        rotate_subtree(pose, parents, a, r);
+    }
+    let mid = position(pose[b]);
+    let tip = position(pose[c]);
+    if let Some(r) = rotation_between(sub(tip, mid), sub(end, mid), 1., std::f64::consts::PI) {
+        rotate_subtree(pose, parents, b, r);
+    }
+    oriented_end(pose, parents, c, saved_end, orientation, weight);
+}
 /// Native model tape, evaluated with the documented skinning matrix A * W(frame).
-pub struct PoseTape(Skeleton);
+pub struct PoseTape(Skeleton, std::sync::OnceLock<Option<(usize, V, V)>>);
 impl PoseTape {
     pub fn read(data: &[u8]) -> io::Result<Self> {
-        Ok(Self(Skeleton::read(data)?))
+        Ok(Self(Skeleton::read(data)?, std::sync::OnceLock::new()))
     }
     pub fn frames(&self) -> u16 {
         self.0.frames
@@ -339,10 +660,71 @@ impl PoseTape {
         rest: bool,
         edits: &[BoneEdit],
     ) -> io::Result<(Vec<[[f32; 4]; 4]>, Vec<[[f32; 4]; 4]>)> {
-        if !rest && frame >= self.0.frames {
-            return Err(bad("RF2 frame outside tape"));
+        self.evaluate_sample(PoseSample::frame(frame), rest, edits, &[], &[])
+    }
+    /// A native local frame blend followed by FK edits, look-at, then two-bone IK.
+    /// All constraint point targets are in model-local metres; remote Actor targets must first
+    /// be resolved by the scene renderer. Names guard against skeleton reassignment.
+    pub fn evaluate_sample(
+        &self,
+        sample: PoseSample,
+        rest: bool,
+        edits: &[BoneEdit],
+        look_at: &[LookAt],
+        ik: &[TwoBoneIk],
+    ) -> io::Result<(Vec<[[f32; 4]; 4]>, Vec<[[f32; 4]; 4]>)> {
+        if !rest && self.0.frames == 0 {
+            return Err(bad("RF2 animation tape empty"));
         }
-        let pose = self.0.edited_pose(frame as usize, rest, edits)?;
+        let mut pose = self.0.sampled_pose(sample, rest, edits)?;
+        let parents = self.0.bones.iter().map(|b| b.parent).collect::<Vec<_>>();
+        for c in look_at.iter().take(128) {
+            if !self.0.bones.get(c.bone).is_some_and(|b| b.name == c.name) {
+                continue;
+            }
+            if let Some(target) = point(&c.target) {
+                aim(
+                    &mut pose,
+                    &parents,
+                    c.bone,
+                    self.look_axis(c),
+                    target,
+                    c.weight as f64,
+                    (c.max_angle as f64).to_radians(),
+                );
+            }
+        }
+        for c in ik.iter().take(128) {
+            let Some(kind) = anatomical_kind(&c.names) else {
+                continue;
+            };
+            let ids = [c.root, c.middle, c.end];
+            if !ids
+                .iter()
+                .zip(&c.names)
+                .all(|(&i, n)| self.0.bones.get(i).is_some_and(|b| b.name == *n))
+                || parents[c.middle] != Some(c.root)
+                || parents[c.end] != Some(c.middle)
+            {
+                continue;
+            }
+            if let Some(target) = point(&c.target) {
+                let pole = c
+                    .pole
+                    .filter(|p| p.iter().all(|v| v.is_finite()))
+                    .map(|p| p.map(|v| v as f64 * 100.));
+                solve_two(
+                    &mut pose,
+                    &parents,
+                    ids,
+                    target,
+                    pole,
+                    c.orientation,
+                    c.weight as f64,
+                    kind,
+                );
+            }
+        }
         let skin = self
             .0
             .bones
@@ -361,6 +743,34 @@ impl PoseTape {
             })
             .collect();
         Ok((skin, world))
+    }
+    fn look_axis(&self, c: &LookAt) -> V {
+        let stored = c.axis.map(|v| v as f64);
+        // Previous releases automatically stored +Z converted using the raw bind
+        // sequence. Only replace this exact legacy head direction, not user axes.
+        if let Some((head, legacy, native)) = *self.1.get_or_init(|| {
+            let (head, _) = crate::rig::head_bone(&self.bone_info())?;
+            let rest = self.0.edited_pose(0, true, &[]).ok()?;
+            let actual = self.0.edited_pose(0, self.0.frames == 0, &[]).ok()?;
+            let convert = |m: M| unit([m[0][2], m[1][2], m[2][2]]);
+            Some((head, convert(rest[head])?, convert(actual[head])?))
+        }) {
+            if c.bone == head && unit(stored).is_some_and(|s| dot(s, legacy) > 0.99999) {
+                return native;
+            }
+        }
+        stored
+    }
+    /// Convert a model-space direction in the original decoded RF2 frame zero into local bone
+    /// coordinates. The SDK's stored bind matrices alone do NOT orient faces in model space:
+    /// e.g. kir_cia bind +Z transforms near local -X, actual frame zero +Z near local -Y.
+    /// All inspected native gameplay actors face model +Z at frame zero.
+    pub fn local_axis_for_direction(&self, bone: usize, model_dir: [f32; 3]) -> Option<[f32; 3]> {
+        let pose = self.0.edited_pose(0, self.0.frames == 0, &[]).ok()?;
+        let m = *pose.get(bone)?;
+        let d = unit(model_dir.map(|v| v as f64))?;
+        let local: V = std::array::from_fn(|i| dot(d, [m[i][0], m[i][1], m[i][2]]));
+        unit(local).map(|v| v.map(|x| x as f32))
     }
     pub fn matrices(&self, frame: u16) -> io::Result<Vec<[[f32; 4]; 4]>> {
         if frame >= self.0.frames {
@@ -411,6 +821,352 @@ pub fn camera_keys(d: &[u8], first: u16, last: u16, fps: u32) -> io::Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn at(p: V) -> M {
+        mat([0., 0., 0., 1.], p)
+    }
+    fn near(a: V, b: V) -> bool {
+        norm(sub(a, b)) < 1e-5
+    }
+    #[test]
+    fn native_row_rotation_and_look_at_subtree() {
+        let parents = [None, Some(0), None];
+        let mut pose = [at([1., 0., 0.]), at([2., 0., 0.]), at([3., 4., 5.])];
+        aim(
+            &mut pose,
+            &parents,
+            0,
+            [1., 0., 0.],
+            [1., 1., 0.],
+            1.,
+            std::f64::consts::PI,
+        );
+        assert!(near(direction([1., 0., 0.], pose[0]), [0., 1., 0.]));
+        assert!(near(position(pose[0]), [1., 0., 0.]));
+        assert!(near(position(pose[1]), [1., 1., 0.]));
+        assert_eq!(pose[2], at([3., 4., 5.]));
+        let r = rotation_between([1., 0., 0.], [-1., 0., 0.], 1., std::f64::consts::PI).unwrap();
+        assert!(near(direction([1., 0., 0.], r), [-1., 0., 0.]));
+    }
+    #[test]
+    fn analytic_ik_keeps_lengths_and_limits_unreachable_target() {
+        let parents = [None, Some(0), Some(1), None];
+        let base = [
+            at([0., 0., 0.]),
+            at([1., 0., 0.]),
+            at([1., 1., 0.]),
+            at([0., 0., 5.]),
+        ];
+        let mut pose = base;
+        let target = [0.1, 1.2, 0.4];
+        solve_two(
+            &mut pose,
+            &parents,
+            [0, 1, 2],
+            target,
+            None,
+            None,
+            1.,
+            LimbKind::RightArm,
+        );
+        assert!(near(position(pose[2]), target));
+        assert!((norm(sub(position(pose[1]), position(pose[0]))) - 1.).abs() < 1e-6);
+        assert!((norm(sub(position(pose[2]), position(pose[1]))) - 1.).abs() < 1e-6);
+        assert_eq!(pose[3], base[3]);
+        solve_two(
+            &mut pose,
+            &parents,
+            [0, 1, 2],
+            [5., 0., 0.],
+            None,
+            None,
+            1.,
+            LimbKind::RightArm,
+        );
+        assert!(near(position(pose[2]), [2., 0., 0.]));
+        let prev = pose;
+        solve_two(
+            &mut pose,
+            &parents,
+            [0, 1, 2],
+            [0., 0., 0.],
+            None,
+            None,
+            0.,
+            LimbKind::RightArm,
+        );
+        assert_eq!(pose, prev);
+    }
+    #[test]
+    fn partial_weight_blends_pole_and_preserves_end_orientation() {
+        let parents = [None, Some(0), Some(1), Some(2)];
+        let original = [
+            at([0., 0., 0.]),
+            at([1., 0., 0.]),
+            at([1., 1., 0.]),
+            at([1., 1.4, 0.]),
+        ];
+        let mut pose = original;
+        let target = [1., 1., 0.];
+        let pole = Some([-1., 2., 0.]);
+        solve_two(
+            &mut pose,
+            &parents,
+            [0, 1, 2],
+            target,
+            pole,
+            None,
+            0.01,
+            LimbKind::RightArm,
+        );
+        assert!(
+            norm(sub(position(pose[1]), position(original[1]))) < 0.05,
+            "small IK weight must not force full pole switch"
+        );
+        assert!(near(position(pose[2]), target));
+        assert!(near(direction([1., 0., 0.], pose[2]), [1., 0., 0.]));
+        assert!(near(
+            sub(position(pose[3]), position(pose[2])),
+            [0., 0.4, 0.]
+        ));
+        let locked = [[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]];
+        let mut pose = original;
+        solve_two(
+            &mut pose,
+            &parents,
+            [0, 1, 2],
+            target,
+            None,
+            Some(locked),
+            0.5,
+            LimbKind::RightArm,
+        );
+        let q = direction([1., 0., 0.], pose[2]);
+        assert!((q[0] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+        assert!((q[1] - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    }
+    #[test]
+    #[ignore = "requires original SDK RF2 resources"]
+    fn sdk_pelvis_rotation_keeps_pinned_hand_and_stable_orientation() {
+        let game = crate::asset::GameRoot::detect().unwrap();
+        let tape =
+            PoseTape::read(&std::fs::read(game.0.join("RF2/actors/kir_cia.rf2")).unwrap()).unwrap();
+        let info = tape.bone_info();
+        let selected = info
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case("Bip01 R Forearm"))
+            .unwrap();
+        let ([root, middle, end], names) = crate::rig::limb_chain(&info, selected).unwrap();
+        let kind = crate::rig::anatomical_kind(&names).unwrap();
+        let pelvis = info
+            .iter()
+            .position(|(n, _)| n.to_ascii_lowercase().contains("pelvis"))
+            .unwrap();
+        let p = |m: [[f32; 4]; 4]| [m[3][0], m[3][1], m[3][2]];
+        let frame = 100;
+        let base = tape.evaluate(frame, false, &[]).unwrap().1;
+        let point = p(base[end]);
+        let pole = crate::rig::initial_pole(p(base[root]), p(base[middle]), point, kind).unwrap();
+        let orientation = crate::rig::orientation_rows(std::array::from_fn(|i| {
+            std::array::from_fn(|j| base[end][i][j])
+        }))
+        .unwrap();
+        let constraint = TwoBoneIk {
+            root,
+            middle,
+            end,
+            names,
+            target: ConstraintTarget::Point(point),
+            pole: Some(pole),
+            orientation: Some(orientation),
+            weight: 1.,
+        };
+        let mut n_reached = 0;
+        let mut n_limited = 0;
+        let mut worst = 0_f64;
+        let mut prev_elbow = None;
+        // Changing the pelvis local rotation is equivalent to editing that native skeleton bone
+        // while the hand's world pin remains fixed (the actor matrix itself is unchanged here).
+        for yaw in [-25., -20., -15., -10., -5., 0., 5., 10., 15., 20., 25.] {
+            let mut edits = vec![BoneEdit::default(); info.len()];
+            edits[pelvis].rotation = [0., yaw, 0.];
+            let native = tape.evaluate(frame, false, &edits).unwrap().1;
+            let got = tape
+                .evaluate_sample(
+                    PoseSample::frame(frame),
+                    false,
+                    &edits,
+                    &[],
+                    &[constraint.clone()],
+                )
+                .unwrap()
+                .1;
+            let x = p(got[root]).map(|v| v as f64);
+            let y = p(got[middle]).map(|v| v as f64);
+            let z = p(got[end]).map(|v| v as f64);
+            let rx = p(native[root]).map(|v| v as f64);
+            let ry = p(native[middle]).map(|v| v as f64);
+            let rz = p(native[end]).map(|v| v as f64);
+            let l = norm(sub(ry, rx));
+            let m = norm(sub(rz, ry));
+            let desired = point.map(|v| v as f64);
+            let dist = norm(sub(desired, x));
+            let residual = norm(sub(z, desired));
+            assert!((norm(sub(y, x)) - l).abs() < 1e-5 && (norm(sub(z, y)) - m).abs() < 1e-5);
+            let fold = (l * l + m * m + 2. * l * m * (155_f64.to_radians()).cos())
+                .max(0.)
+                .sqrt()
+                .min(norm(sub(rz, rx)));
+            if dist <= l + m && dist >= fold {
+                n_reached += 1;
+                worst = worst.max(residual);
+                assert!(
+                    residual < 0.001,
+                    "reachable pin moved {residual} m at pelvis {yaw}"
+                );
+            } else {
+                n_limited += 1;
+                assert!(
+                    (residual - (dist - (l + m)).max(fold - dist).max(0.)).abs() < 0.001,
+                    "unreachable pin must clamp to length"
+                );
+            }
+            let rows = crate::rig::orientation_rows(std::array::from_fn(|i| {
+                std::array::from_fn(|j| got[end][i][j])
+            }))
+            .unwrap();
+            for i in 0..3 {
+                assert!(
+                    norm(sub(
+                        rows[i].map(|v| v as f64),
+                        orientation[i].map(|v| v as f64)
+                    )) < 0.002,
+                    "pinned wrist twisted"
+                );
+            }
+            if let Some(prev) = prev_elbow {
+                assert!(
+                    norm(sub(y, prev)) < 0.25,
+                    "elbow jumped between adjacent pelvis keys"
+                );
+            }
+            prev_elbow = Some(y);
+        }
+        println!("SDK pelvis pin: {n_reached} reachable, {n_limited} reach-limited, worst reachable {worst:.6}m; wrist orientation preserved");
+        assert!(n_reached >= 5);
+    }
+    #[test]
+    #[ignore = "requires original SDK RF2 resources"]
+    fn sdk_head_axis_uses_real_original_frame_not_bind_pose() {
+        let game = crate::asset::GameRoot::detect().unwrap();
+        for file in ["kir_cia.rf2", "act_guntrader.rf2", "kir_driver.rf2"] {
+            let t = PoseTape::read(&std::fs::read(game.0.join("RF2/actors").join(file)).unwrap())
+                .unwrap();
+            let (head, name) = crate::rig::head_bone(&t.bone_info()).unwrap();
+            assert!(name.eq_ignore_ascii_case("GR_01_HEAD"));
+            let axis = t.local_axis_for_direction(head, [0., 0., 1.]).unwrap();
+            let pose = t.0.pose(0).unwrap();
+            let forward = unit(direction(axis.map(|v| v as f64), pose[head])).unwrap();
+            assert!(
+                dot(forward, [0., 0., 1.]) > 0.9999,
+                "{file}: wrong face axis"
+            );
+            let target = add(position(pose[head]), [100., 15., 120.]);
+            let look = LookAt {
+                bone: head,
+                name,
+                target: ConstraintTarget::Point(target.map(|v| v as f32 / 100.)),
+                axis,
+                weight: 1.,
+                max_angle: 80.,
+            };
+            let mut legacy = look.clone();
+            let old = t.0.edited_pose(0, true, &[]).unwrap()[head];
+            legacy.axis = unit([old[0][2], old[1][2], old[2][2]])
+                .unwrap()
+                .map(|x| x as f32);
+            let (_, bones) = t
+                .evaluate_sample(PoseSample::frame(0), false, &[], &[look], &[])
+                .unwrap();
+            let (_, legacy_bones) = t
+                .evaluate_sample(PoseSample::frame(0), false, &[], &[legacy], &[])
+                .unwrap();
+            for i in 0..3 {
+                assert!(
+                    norm(sub(
+                        [bones[head][i][0], bones[head][i][1], bones[head][i][2]].map(|v| v as f64),
+                        [
+                            legacy_bones[head][i][0],
+                            legacy_bones[head][i][1],
+                            legacy_bones[head][i][2]
+                        ]
+                        .map(|v| v as f64)
+                    )) < 0.0001,
+                    "{file}: legacy head axis was not repaired"
+                );
+            }
+            let m = bones[head].map(|r| r.map(|v| v as f64));
+            let a = unit(direction(axis.map(|v| v as f64), m)).unwrap();
+            let b = unit(sub(scale(target, 0.01), position(m))).unwrap();
+            assert!(dot(a, b) > 0.9999, "{file}: native look-at failed");
+        }
+    }
+    #[test]
+    #[ignore = "requires native installed RF2 resources"]
+    fn native_sdk_pose_blend_and_ik() {
+        let game = crate::asset::GameRoot::detect().unwrap();
+        let tape =
+            PoseTape::read(&std::fs::read(game.0.join("RF2/actors/kir_cia.rf2")).unwrap()).unwrap();
+        assert!(tape.frames() > 20);
+        let a = tape.evaluate(0, false, &[]).unwrap();
+        let b = tape.evaluate(20, false, &[]).unwrap();
+        let sample = |weight| PoseSample {
+            frame: 20.,
+            previous: Some(0.),
+            weight,
+        };
+        assert_eq!(
+            a,
+            tape.evaluate_sample(sample(0.), false, &[], &[], &[])
+                .unwrap()
+        );
+        assert_eq!(
+            b,
+            tape.evaluate_sample(sample(1.), false, &[], &[], &[])
+                .unwrap()
+        );
+        let mixed = tape
+            .evaluate_sample(sample(0.5), false, &[], &[], &[])
+            .unwrap();
+        assert_ne!(mixed.0, a.0);
+        assert_ne!(mixed.0, b.0);
+        let info = tape.bone_info();
+        let end = info
+            .iter()
+            .position(|(n, _)| n.to_ascii_lowercase().replace(' ', "").ends_with("rhand"))
+            .expect("native right hand");
+        let ([root, middle, end], names) = crate::rig::limb_chain(&info, end).unwrap();
+        let tip = position(mixed.1[end].map(|r| r.map(|f| f as f64)));
+        let origin = position(mixed.1[root].map(|r| r.map(|f| f as f64)));
+        let target = add(origin, scale(sub(tip, origin), 0.8));
+        let constraint = TwoBoneIk {
+            root,
+            middle,
+            end,
+            names,
+            target: ConstraintTarget::Point(target.map(|f| f as f32)),
+            pole: None,
+            orientation: None,
+            weight: 1.,
+        };
+        let ik = tape
+            .evaluate_sample(sample(0.5), false, &[], &[], &[constraint])
+            .unwrap();
+        let new_tip = position(ik.1[end].map(|r| r.map(|f| f as f64)));
+        assert!(
+            norm(sub(new_tip, target)) < 0.005,
+            "native end effector didn't follow target: {new_tip:?} vs {target:?}"
+        );
+    }
     #[test]
     fn invalid() {
         assert!(camera_keys(&[0; 100], 0, 1, 30).is_err());

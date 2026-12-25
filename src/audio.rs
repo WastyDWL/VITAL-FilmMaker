@@ -49,6 +49,16 @@ fn is_local_drive_path(path: &Path) -> bool {
     ) && path.is_absolute()
 }
 
+fn imported_audio_path(path: &Path) -> io::Result<PathBuf> {
+    if !is_local_drive_path(path) || !accepted_extension(path) {
+        return Err(data_error("Select a local WAV, OGG or MP3 file"));
+    }
+    let path = fs::canonicalize(path)?;
+    if !is_local_drive_path(&path) || !path.is_file() {
+        return Err(data_error("Select a local WAV, OGG or MP3 file"));
+    }
+    Ok(path)
+}
 /// Game resources must remain inside the installed game's sounds directory. Imported
 /// paths are selected explicitly in the UI and remain local paths, not network URLs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -96,6 +106,408 @@ impl AudioPath {
 fn gain_default() -> f32 {
     1.0
 }
+/// Authored mixer routing; Auto classifies original game paths and leaves imported
+/// material on Effects until the author explicitly chooses another bus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBus {
+    #[default]
+    Auto,
+    Voice,
+    Environment,
+    Music,
+    Effects,
+}
+impl AudioBus {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Voice,
+        Self::Environment,
+        Self::Music,
+        Self::Effects,
+    ];
+    pub const MIX_BUSES: [Self; 4] = [Self::Voice, Self::Environment, Self::Music, Self::Effects];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто",
+            Self::Voice => "Голоса",
+            Self::Environment => "Окружение",
+            Self::Music => "Музыка",
+            Self::Effects => "Эффекты",
+        }
+    }
+    pub fn classify(path: &AudioPath) -> Self {
+        let AudioPath::Game(rel) = path else {
+            return Self::Effects;
+        };
+        let folder = rel
+            .split(['/', '\\'])
+            .nth(1)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match folder.as_str() {
+            "voice" | "voices" | "dialogue" | "dialogues" => Self::Voice,
+            "music" => Self::Music,
+            "amb" | "animal" | "bar_new" | "city_sound" | "dvor" | "kichen" | "room" | "street"
+            | "vodopad_reka" => Self::Environment,
+            _ => Self::Effects,
+        }
+    }
+}
+/// A linear unity gain (1 = 0 dB) and explicit mute/solo. Mute wins over solo.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusMix {
+    pub gain: f32,
+    pub mute: bool,
+    pub solo: bool,
+}
+impl Default for BusMix {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            mute: false,
+            solo: false,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioMixer {
+    pub master_gain: f32,
+    pub master_mute: bool,
+    pub voice: BusMix,
+    pub environment: BusMix,
+    pub music: BusMix,
+    pub effects: BusMix,
+}
+impl Default for AudioMixer {
+    fn default() -> Self {
+        Self {
+            master_gain: 1.0,
+            master_mute: false,
+            voice: BusMix::default(),
+            environment: BusMix::default(),
+            music: BusMix::default(),
+            effects: BusMix::default(),
+        }
+    }
+}
+impl AudioMixer {
+    pub fn bus(&self, bus: AudioBus) -> &BusMix {
+        match bus {
+            AudioBus::Voice => &self.voice,
+            AudioBus::Environment => &self.environment,
+            AudioBus::Music => &self.music,
+            AudioBus::Auto | AudioBus::Effects => &self.effects,
+        }
+    }
+    pub fn bus_mut(&mut self, bus: AudioBus) -> &mut BusMix {
+        match bus {
+            AudioBus::Voice => &mut self.voice,
+            AudioBus::Environment => &mut self.environment,
+            AudioBus::Music => &mut self.music,
+            AudioBus::Auto | AudioBus::Effects => &mut self.effects,
+        }
+    }
+    /// Resolve muted/solo tracks and return a non-destructive playback view of the clip.
+    /// Both the live transport and offline mix use this exact view (no gain is written
+    /// back into the authored clip). The final per-clip gain is bounded as before.
+    pub fn apply(&self, clip: &AudioClip) -> Option<AudioClip> {
+        let b = self.bus(clip.resolved_bus());
+        if self.master_mute
+            || b.mute
+            || (AudioBus::MIX_BUSES.iter().any(|&v| self.bus(v).solo) && !b.solo)
+        {
+            return None;
+        }
+        let clean = |g: f32| {
+            if g.is_finite() {
+                g.clamp(0.0, 4.0)
+            } else {
+                0.0
+            }
+        };
+        let gain = (clean(clip.gain) * clean(b.gain) * clean(self.master_gain)).min(4.0);
+        if gain == 0.0 {
+            return None;
+        }
+        let mut out = clip.clone();
+        out.gain = gain;
+        Some(out)
+    }
+}
+/// An authored point sound source in world metres (Y up). A centred stereo source
+/// remains unchanged unless this is explicitly enabled by the author.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpatialSource {
+    pub position: [f32; 3],
+    pub reference_distance: f32,
+    pub far_distance: f32,
+}
+impl Default for SpatialSource {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            reference_distance: 2.0,
+            far_distance: 100.0,
+        }
+    }
+}
+impl SpatialSource {
+    pub fn valid(&self) -> bool {
+        self.position.iter().all(|v| v.is_finite())
+            && self.reference_distance.is_finite()
+            && self.far_distance.is_finite()
+            && self.reference_distance >= 0.01
+            && self.far_distance > self.reference_distance
+            && self.far_distance <= 10000.0
+    }
+    fn listener(self, camera: &crate::project::CameraKey) -> (f32, f32) {
+        // f64 avoids overflow for unusual authored coordinates. X/Z azimuth follows
+        // Renderer::Camera's Y-up orientation and +Z forward / +X right convention.
+        let delta: [f64; 3] =
+            std::array::from_fn(|i| self.position[i] as f64 - camera.position[i] as f64);
+        let distance = delta[0].hypot(delta[1]).hypot(delta[2]);
+        let near = self.reference_distance as f64;
+        let far = self.far_distance as f64;
+        let gain = if distance <= near {
+            1.0
+        } else if distance >= far {
+            0.0
+        } else {
+            ((near / distance - near / far) / (1.0 - near / far)).clamp(0.0, 1.0)
+        };
+        let fx = camera.forward[0] as f64;
+        let fz = camera.forward[2] as f64;
+        let heading = fx.hypot(fz);
+        let horizontal = delta[0].hypot(delta[2]);
+        let pan = if heading <= 1e-8 || horizontal <= 1e-8 {
+            0.0
+        } else {
+            ((fz * delta[0] - fx * delta[2]) / (heading * horizontal)).clamp(-1.0, 1.0)
+        };
+        (
+            if gain.is_finite() { gain as f32 } else { 1.0 },
+            if pan.is_finite() { pan as f32 } else { 0.0 },
+        )
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpatialKey {
+    time: f64,
+    gain: f32,
+    pan: f32,
+}
+/// Nonserialized playback cache: calculated from the immutable authored camera path.
+/// Duplicate timestamps represent an exact hard-cut left limit and right value.
+#[derive(Clone, Debug, Default)]
+pub struct SpatialCurve {
+    keys: std::sync::Arc<[SpatialKey]>,
+}
+impl PartialEq for SpatialCurve {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.keys, &other.keys) || self.keys == other.keys
+    }
+}
+impl SpatialCurve {
+    const MAX_EVENTS: usize = 4096;
+    const MAX_REGULAR: usize = 4096;
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+    fn cursor(&self, time: f64) -> SpatialCursor<'_> {
+        SpatialCursor {
+            keys: &self.keys,
+            next: self.keys.partition_point(|k| k.time <= time),
+        }
+    }
+    /// A bounded 30 Hz interpolation curve plus exact authored key/cut boundaries.
+    /// Duplicate-time keys retain the previous camera up to but not at the cut;
+    /// unlike subtracting a fixed delta, this does not smear an abrupt switch over
+    /// an entire audio block. CPU/memory stay bounded even for long sequences.
+    fn build(
+        source: SpatialSource,
+        p: &crate::project::Project,
+        start: f32,
+        end: f32,
+        fallback: Option<&crate::project::CameraKey>,
+    ) -> Option<Self> {
+        use crate::project::CameraInterpolation;
+        if !source.valid() || !start.is_finite() || !end.is_finite() || end <= start {
+            return None;
+        }
+        // Exclude the portion after the export boundary when possible, but preserve
+        // arbitrary authored clip bounds when they remain within the supported range.
+        let start = start.max(0.0);
+        let end = if p.duration.is_finite() {
+            end.min(p.duration.max(start))
+        } else {
+            end
+        };
+        if end <= start {
+            return None;
+        }
+        // At a cut, sample a left limit at the previous representable f32 and store
+        // it at the exact same timestamp as the new value. Binary search selects
+        // the right hand value for the first sample at/after the cut.
+        let mut cuts: Vec<f32> = p
+            .director
+            .cuts
+            .iter()
+            .filter_map(|c| (c.t.is_finite() && c.t > start && c.t <= end).then_some(c.t))
+            .take(Self::MAX_EVENTS + 1)
+            .collect();
+        let mut authored: Vec<f32> = Vec::new();
+        let key_lists = std::iter::once(p.camera.as_slice())
+            .chain(p.director.cameras.iter().map(|c| c.keys.as_slice()));
+        for keys in key_lists {
+            for k in keys
+                .iter()
+                .filter(|k| k.t.is_finite() && k.t > start && k.t < end)
+            {
+                if authored.len() < Self::MAX_EVENTS {
+                    authored.push(k.t);
+                }
+            }
+            for pair in keys.windows(2) {
+                let t = pair[1].t;
+                if pair[0].interpolation == CameraInterpolation::Cut
+                    && t.is_finite()
+                    && t > start
+                    && t <= end
+                {
+                    cuts.push(t);
+                    if cuts.len() > Self::MAX_EVENTS {
+                        return None;
+                    }
+                }
+            }
+        }
+        if cuts.len() > Self::MAX_EVENTS {
+            return None;
+        }
+        cuts.sort_by(f32::total_cmp);
+        cuts.dedup();
+        // Use capped regular subdivisions and exact knots, prioritizing hard cuts.
+        let regular = ((end - start) as f64 * 30.0)
+            .ceil()
+            .clamp(1.0, Self::MAX_REGULAR as f64) as usize;
+        let mut times: Vec<(f32, bool)> =
+            Vec::with_capacity(regular + 1 + authored.len() + cuts.len() * 2);
+        for i in 0..=regular {
+            let t = if i == 0 {
+                start
+            } else if i == regular {
+                end
+            } else {
+                (start as f64 + (end - start) as f64 * i as f64 / regular as f64) as f32
+            };
+            times.push((t, false));
+        }
+        times.extend(authored.into_iter().map(|t| (t, false)));
+        // true sorts first in the comparator (left side of a hard cut).
+        for t in cuts {
+            times.push((t, true));
+            times.push((t, false));
+        }
+        times.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        times.dedup();
+        let mut out = Vec::with_capacity(times.len());
+        for (t, left) in times {
+            let sample_time = if left && t > 0.0 {
+                f32::from_bits(t.to_bits() - 1)
+            } else {
+                t
+            };
+            let owned = p.sample(sample_time);
+            let camera = owned.as_ref().or(fallback)?;
+            let (gain, pan) = source.listener(camera);
+            out.push(SpatialKey {
+                time: t as f64,
+                gain,
+                pan,
+            });
+        }
+        Some(Self { keys: out.into() })
+    }
+}
+struct SpatialCursor<'a> {
+    keys: &'a [SpatialKey],
+    next: usize,
+}
+impl SpatialCursor<'_> {
+    fn at(&mut self, time: f64) -> (f32, f32) {
+        while self.next < self.keys.len() && self.keys[self.next].time <= time {
+            self.next += 1;
+        }
+        let Some(a) = self.next.checked_sub(1).and_then(|i| self.keys.get(i)) else {
+            return self.keys.first().map_or((1., 0.), |k| (k.gain, k.pan));
+        };
+        let Some(b) = self.keys.get(self.next) else {
+            return (a.gain, a.pan);
+        };
+        let u = ((time - a.time) / (b.time - a.time).max(f64::EPSILON)).clamp(0., 1.) as f32;
+        (a.gain + (b.gain - a.gain) * u, a.pan + (b.pan - a.pan) * u)
+    }
+}
+/// Report the exact consequence of an explicitly selected replacement file.
+/// Timeline start/end remain author-controlled; the new source may run out earlier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioRelinkReport {
+    pub old_duration: f32,
+    pub new_duration: f32,
+    pub old_source_in: f32,
+    pub new_source_in: f32,
+    /// A game Auto route (e.g. VOICES) would become Effects on an imported path.
+    /// Preserve its *effective* bus explicitly in that case, and disclose it.
+    pub preserved_auto_bus: Option<AudioBus>,
+}
+impl AudioRelinkReport {
+    pub fn source_in_clamped(&self) -> bool {
+        self.old_source_in.to_bits() != self.new_source_in.to_bits()
+    }
+}
+/// Exact source resolution diagnostics for existing authored tracks; no search,
+/// substitution, copying, decoding or modification of game/authoring files.
+#[derive(Clone, Debug)]
+pub struct MissingAudio {
+    pub track_index: usize,
+    pub uid: u64,
+    pub name: String,
+    pub source: AudioPath,
+    pub expected_path: PathBuf,
+    pub error: String,
+}
+pub fn resolve_missing_audio(
+    game: &GameRoot,
+    tracks: &[crate::project::Track],
+) -> Vec<MissingAudio> {
+    tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(track_index, t)| {
+            let source = t.audio.as_ref()?.path.clone();
+            let error = source.resolve(game).err()?.to_string();
+            let expected_path = match &source {
+                AudioPath::Game(rel) => game.0.join(rel),
+                AudioPath::Imported(p) => p.clone(),
+            };
+            Some(MissingAudio {
+                track_index,
+                uid: t.rig.uid,
+                name: t.name.clone(),
+                source,
+                expected_path,
+                error,
+            })
+        })
+        .collect()
+}
 /// Source duration is independent of timeline in/out. source_in is an offset in seconds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AudioClip {
@@ -110,8 +522,76 @@ pub struct AudioClip {
     pub fade_in: f32,
     #[serde(default)]
     pub fade_out: f32,
+    #[serde(default)]
+    pub bus: AudioBus,
+    /// Linear stereo balance: -1 left, 0 exact legacy center, +1 right.
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub spatial: Option<SpatialSource>,
+    #[serde(skip)]
+    pub spatial_curve: SpatialCurve,
 }
 impl AudioClip {
+    pub fn set_spatial(
+        &mut self,
+        position: [f32; 3],
+        reference_distance: f32,
+        far_distance: f32,
+    ) -> bool {
+        let source = SpatialSource {
+            position,
+            reference_distance,
+            far_distance,
+        };
+        if !source.valid() {
+            return false;
+        }
+        self.spatial = Some(source);
+        self.spatial_curve = Default::default();
+        true
+    }
+    pub fn clear_spatial(&mut self) {
+        self.spatial = None;
+        self.spatial_curve = Default::default();
+    }
+    /// Prepare a cloned playback clip after an authored camera/clip edit, not on
+    /// every timer tick. Returns false if the director has no usable listener key
+    /// (the unchanged stereo mix remains audible), or the event budget is exceeded.
+    pub fn prepare_spatial(&mut self, p: &crate::project::Project, start: f32, end: f32) -> bool {
+        self.prepare_spatial_with_fallback(p, start, end, None)
+    }
+    pub fn prepare_spatial_with_fallback(
+        &mut self,
+        p: &crate::project::Project,
+        start: f32,
+        end: f32,
+        fallback: Option<&crate::project::CameraKey>,
+    ) -> bool {
+        self.spatial_curve = Default::default();
+        let Some(source) = self.spatial else {
+            return true;
+        };
+        let Some(curve) = SpatialCurve::build(source, p, start, end, fallback) else {
+            return false;
+        };
+        self.spatial_curve = curve;
+        true
+    }
+    pub fn resolved_bus(&self) -> AudioBus {
+        if self.bus == AudioBus::Auto {
+            AudioBus::classify(&self.path)
+        } else {
+            self.bus
+        }
+    }
+    pub fn set_pan(&mut self, pan: f32) {
+        self.pan = if pan.is_finite() {
+            pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
     /// Update manual envelope lengths without modifying the source audio. The requested
     /// values are retained across timeline trims; the mixer fits them to the audible span.
     pub fn set_fades(&mut self, fade_in: f32, fade_out: f32) {
@@ -135,16 +615,61 @@ impl AudioClip {
             gain: 1.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            bus: AudioBus::Auto,
+            pan: 0.0,
+            spatial: None,
+            spatial_curve: Default::default(),
+        })
+    }
+    /// Relink only to a file consciously chosen by the author. Fully validate the
+    /// existing source's decoded duration first; a failed replacement leaves every
+    /// authored field untouched. The clip's fades remain requested values (bounded
+    /// to the audible span by ClipEnvelope), not silently shortened during relink.
+    pub fn relink_external(&mut self, path: &Path) -> io::Result<AudioRelinkReport> {
+        let path = imported_audio_path(path)?;
+        let decoded = decode(&path)?;
+        let duration = decoded.frames() as f32 / decoded.rate as f32;
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(data_error("Replacement audio has no playable duration"));
+        }
+        let old_duration = self.duration;
+        let old_source_in = self.source_in;
+        // A shorter file cannot honor an out-of-range start offset. Preserve the
+        // original when valid; otherwise retain up to a 10 ms tail (or the entire
+        // source when shorter) so the start is not equal to EOF. Report explicitly.
+        let source_in =
+            if old_source_in.is_finite() && old_source_in >= 0.0 && old_source_in < duration {
+                old_source_in
+            } else if old_source_in.is_finite() && old_source_in >= duration {
+                (duration - 0.01).max(0.0)
+            } else {
+                0.0
+            };
+        let prior_bus = self.resolved_bus();
+        let replacement = AudioPath::Imported(path);
+        let preserved_auto_bus =
+            if self.bus == AudioBus::Auto && prior_bus != AudioBus::classify(&replacement) {
+                Some(prior_bus)
+            } else {
+                None
+            };
+        self.path = replacement;
+        self.duration = duration;
+        self.source_in = source_in;
+        if let Some(bus) = preserved_auto_bus {
+            self.bus = bus;
+        }
+        self.spatial_curve = Default::default(); // runtime cache only; authored position is preserved
+        Ok(AudioRelinkReport {
+            old_duration,
+            new_duration: duration,
+            old_source_in,
+            new_source_in: source_in,
+            preserved_auto_bus,
         })
     }
     pub fn import(path: &Path) -> io::Result<Self> {
-        if !is_local_drive_path(path) || !accepted_extension(path) {
-            return Err(data_error("Select a local WAV, OGG or MP3 file"));
-        }
-        let path = fs::canonicalize(path)?;
-        if !is_local_drive_path(&path) || !path.is_file() {
-            return Err(data_error("Select a local WAV, OGG or MP3 file"));
-        }
+        let path = imported_audio_path(path)?;
         let duration = probe_duration(&path)?;
         Ok(Self {
             path: AudioPath::Imported(path),
@@ -153,6 +678,10 @@ impl AudioClip {
             gain: 1.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            bus: AudioBus::Auto,
+            pan: 0.0,
+            spatial: None,
+            spatial_curve: Default::default(),
         })
     }
 }
@@ -181,6 +710,8 @@ impl AudioTrack {
             && self.clip.fade_in >= 0.0
             && self.clip.fade_out.is_finite()
             && self.clip.fade_out >= 0.0
+            && self.clip.pan.is_finite()
+            && self.clip.spatial.as_ref().is_none_or(SpatialSource::valid)
     }
 }
 // Vital stores most OGG assets inside a dummy PCM/WAVE RIFF header. Its length
@@ -329,7 +860,23 @@ impl Decoded {
         y0 + (y1 - y0) * f
     }
 }
-fn decode_reader(mut format: Box<dyn FormatReader>) -> io::Result<Decoded> {
+fn check_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> io::Result<()> {
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Audio render cancelled",
+        ));
+    }
+    Ok(())
+}
+fn decode_reader(format: Box<dyn FormatReader>) -> io::Result<Decoded> {
+    decode_reader_cancellable(format, None)
+}
+fn decode_reader_cancellable(
+    mut format: Box<dyn FormatReader>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<Decoded> {
+    check_cancelled(cancel)?;
     let track = format
         .default_track()
         .ok_or_else(|| data_error("Audio stream missing"))?;
@@ -341,6 +888,7 @@ fn decode_reader(mut format: Box<dyn FormatReader>) -> io::Result<Decoded> {
     let mut channels = 0;
     let mut samples = Vec::new();
     loop {
+        check_cancelled(cancel)?;
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(DecodeError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -387,6 +935,7 @@ fn decode_reader(mut format: Box<dyn FormatReader>) -> io::Result<Decoded> {
             }
         }
     }
+    check_cancelled(cancel)?;
     if samples.is_empty() || rate == 0 || channels == 0 {
         return Err(data_error("No audio samples decoded"));
     }
@@ -397,7 +946,20 @@ fn decode_reader(mut format: Box<dyn FormatReader>) -> io::Result<Decoded> {
     })
 }
 fn decode(path: &Path) -> io::Result<Decoded> {
-    decode_reader(reader(path)?)
+    decode_cancellable(path, None)
+}
+fn decode_cancellable(
+    path: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<Decoded> {
+    check_cancelled(cancel)?;
+    decode_reader_cancellable(reader(path)?, cancel)
+}
+/// Read an explicitly authored existing audio source for dialogue analysis. Returns
+/// native sample rate, channel count, and interleaved PCM; no source is modified.
+pub fn dialogue_pcm(game: &GameRoot, clip: &AudioClip) -> io::Result<(u32, usize, Vec<i16>)> {
+    let decoded = decode(&clip.path.resolve(game)?)?;
+    Ok((decoded.rate, decoded.channels, decoded.samples))
 }
 struct Cached {
     data: Decoded,
@@ -411,6 +973,14 @@ struct AudioCache {
 }
 impl AudioCache {
     fn ensure(&mut self, path: &Path) -> io::Result<()> {
+        self.ensure_cancellable(path, None)
+    }
+    fn ensure_cancellable(
+        &mut self,
+        path: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> io::Result<()> {
+        check_cancelled(cancel)?;
         self.tick += 1;
         if let Some(cached) = self.entries.get_mut(path) {
             cached.used = self.tick;
@@ -419,10 +989,12 @@ impl AudioCache {
         if self.failed.contains(path) {
             return Err(data_error("Audio source previously failed"));
         }
-        let data = match decode(path) {
+        let data = match decode_cancellable(path, cancel) {
             Ok(data) => data,
             Err(e) => {
-                self.failed.insert(path.to_owned());
+                if e.kind() != io::ErrorKind::Interrupted {
+                    self.failed.insert(path.to_owned());
+                }
                 return Err(e);
             }
         };
@@ -523,10 +1095,45 @@ impl ClipEnvelope {
         ramp(time - self.start, self.fade_in).min(ramp(self.end - time, self.fade_out)) as f32
     }
 }
+/// The one sample mixer used by the WinMM preview, MP4 PCM export and native
+/// cutscene WAV export. Keeping this contribution separate lets the offline mixer
+/// decode/evict one active source at a time without ever omitting overlaps.
+fn mix_track(sum: &mut [f32], time: f64, t: &AudioTrack, decoded: &Decoded) {
+    let gain = t.clip.gain.clamp(0.0, 4.0);
+    let pan = t.clip.pan.clamp(-1.0, 1.0);
+    let balance = [1.0 - pan.max(0.0), 1.0 + pan.min(0.0)];
+    let envelope = ClipEnvelope::new(t, decoded);
+    let positional = !t.clip.spatial_curve.is_empty();
+    let mut spatial = t.clip.spatial_curve.cursor(time);
+    for (frame, sample) in sum.chunks_exact_mut(2).enumerate() {
+        let t_global = time + frame as f64 / OUTPUT_RATE as f64;
+        if t_global < t.start as f64 || t_global >= t.end as f64 {
+            continue;
+        }
+        let t_source = t_global - t.start as f64 + t.clip.source_in as f64;
+        let gain = gain * envelope.gain_at(t_global);
+        if positional {
+            let (attenuation, camera_pan) = spatial.at(t_global);
+            let pan = (camera_pan + pan).clamp(-1.0, 1.0);
+            // Positioned mono source; viewport and both export paths use the same
+            // camera-relative attenuation, authored pan and continuous fade.
+            let mono = (decoded.sample_at(t_source, 0) + decoded.sample_at(t_source, 1))
+                * 0.5
+                * gain
+                * attenuation;
+            sample[0] += mono * (1.0 - pan.max(0.0));
+            sample[1] += mono * (1.0 + pan.min(0.0));
+        } else {
+            for ch in 0..2 {
+                sample[ch] += decoded.sample_at(t_source, ch) * gain * balance[ch];
+            }
+        }
+    }
+}
+fn pcm16(v: f32) -> i16 {
+    v.round().clamp(-32768.0, 32767.0) as i16
+}
 fn mix_block(out: &mut [i16], time: f64, tracks: &[ResolvedTrack], cache: &mut AudioCache) {
-    out.fill(0);
-    // Keep an accumulator until all overlaps are summed so the result is independent of
-    // track ordering. Saturate only once at the output.
     let mut sum = vec![0.0f32; out.len()];
     let block_end = time + (out.len() / 2) as f64 / OUTPUT_RATE as f64;
     for r in tracks {
@@ -539,45 +1146,22 @@ fn mix_block(out: &mut [i16], time: f64, tracks: &[ResolvedTrack], cache: &mut A
             continue;
         };
         cached.used = cache.tick;
-        let gain = t.clip.gain.clamp(0.0, 4.0);
-        let envelope = ClipEnvelope::new(t, &cached.data);
-        for (frame, sample) in sum.chunks_exact_mut(2).enumerate() {
-            let t_global = time + frame as f64 / OUTPUT_RATE as f64;
-            if t_global < t.start as f64 || t_global >= t.end as f64 {
-                continue;
-            }
-            let t_source = t_global - t.start as f64 + t.clip.source_in as f64;
-            let gain = gain * envelope.gain_at(t_global);
-            for ch in 0..2 {
-                sample[ch] += cached.data.sample_at(t_source, ch) * gain;
-            }
-        }
+        mix_track(&mut sum, time, t, &cached.data);
     }
     for (dst, f) in out.iter_mut().zip(sum) {
-        *dst = f.round().clamp(-32768.0, 32767.0) as i16;
+        *dst = pcm16(f);
     }
 }
-
-/// Export the already-authored timeline, using the same sample rate, source offsets
-/// and gain as the live mixer. No generated audio and no missing source substitution.
-pub fn write_movie_wav(
+fn resolve_offline_tracks(
     game: &GameRoot,
     clips: &[AudioTrack],
     seconds: f64,
-    destination: &Path,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> io::Result<()> {
-    use std::{
-        io::{BufWriter, Write},
-        sync::atomic::Ordering,
-    };
-    let frames = (seconds * OUTPUT_RATE as f64).round() as u64;
-    let bytes = frames
-        .checked_mul(4)
-        .filter(|n| *n <= u32::MAX as u64 - 36)
-        .ok_or_else(|| data_error("Audio track too long for WAV"))? as u32;
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<Vec<ResolvedTrack>> {
+    check_cancelled(cancel)?;
     let mut tracks = Vec::new();
     for t in clips {
+        check_cancelled(cancel)?;
         if t.start as f64 >= seconds || t.end <= 0. || t.clip.gain <= 0. {
             continue;
         }
@@ -589,25 +1173,83 @@ pub fn write_movie_wav(
             path: t.clip.path.resolve(game)?,
         });
     }
+    Ok(tracks)
+}
+fn mix_offline_block(
+    out: &mut [i16],
+    frame: u64,
+    tracks: &[ResolvedTrack],
+    cache: &mut AudioCache,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
+    let time = frame as f64 / OUTPUT_RATE as f64;
+    let end = (frame + (out.len() / 2) as u64) as f64 / OUTPUT_RATE as f64;
+    let mut sum = vec![0.0f32; out.len()];
+    for r in tracks
+        .iter()
+        .filter(|r| (r.track.start as f64) < end && (r.track.end as f64) > time)
+    {
+        // Decode/mix before ensuring the next source; CACHE_LIMIT eviction never
+        // causes a clip to be dropped from a dense offline mix.
+        cache.ensure_cancellable(&r.path, cancel)?;
+        mix_track(&mut sum, time, &r.track, &cache.entries[&r.path].data);
+    }
+    for (dst, v) in out.iter_mut().zip(sum) {
+        *dst = pcm16(v);
+    }
+    Ok(())
+}
+fn wav_header(rate: u32, channels: u16, bytes: u32) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    h[..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&(36 + bytes).to_le_bytes());
+    h[8..16].copy_from_slice(b"WAVEfmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes());
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&rate.to_le_bytes());
+    let align = channels * 2;
+    h[28..32].copy_from_slice(&(rate * align as u32).to_le_bytes());
+    h[32..34].copy_from_slice(&align.to_le_bytes());
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&bytes.to_le_bytes());
+    h
+}
+/// Export the already-authored timeline, using the same sample rate, source offsets,
+/// fades, panning and camera-relative audio as the live mixer.
+/// No generated audio and no missing source substitution.
+pub fn write_movie_wav(
+    game: &GameRoot,
+    clips: &[AudioTrack],
+    seconds: f64,
+    destination: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    use std::{
+        io::{BufWriter, Write},
+        sync::atomic::Ordering,
+    };
+    if !seconds.is_finite() || seconds <= 0. {
+        return Err(data_error("Invalid export audio duration"));
+    }
+    let frames = (seconds * OUTPUT_RATE as f64).round() as u64;
+    let bytes = frames
+        .checked_mul(4)
+        .filter(|n| *n <= u32::MAX as u64 - 36)
+        .ok_or_else(|| data_error("Audio track too long for WAV"))? as u32;
+    let tracks = resolve_offline_tracks(game, clips, seconds, Some(cancelled))?;
+    check_cancelled(Some(cancelled))?;
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)?;
     let mut out = BufWriter::new(file);
-    out.write_all(b"RIFF")?;
-    out.write_all(&(36 + bytes).to_le_bytes())?;
-    out.write_all(b"WAVEfmt ")?;
-    out.write_all(&16u32.to_le_bytes())?;
-    out.write_all(&1u16.to_le_bytes())?;
-    out.write_all(&2u16.to_le_bytes())?;
-    out.write_all(&OUTPUT_RATE.to_le_bytes())?;
-    out.write_all(&(OUTPUT_RATE * 4).to_le_bytes())?;
-    out.write_all(&4u16.to_le_bytes())?;
-    out.write_all(&16u16.to_le_bytes())?;
-    out.write_all(b"data")?;
-    out.write_all(&bytes.to_le_bytes())?;
+    out.write_all(&wav_header(OUTPUT_RATE, 2, bytes))?;
     let mut cache = AudioCache::default();
     let mut pos = 0u64;
+    let mut block = vec![0i16; BLOCK_FRAMES * 2];
     let mut pcm = Vec::with_capacity(BLOCK_FRAMES * 4);
     while pos < frames {
         if cancelled.load(Ordering::Relaxed) {
@@ -617,38 +1259,129 @@ pub fn write_movie_wav(
             ));
         }
         let n = (frames - pos).min(BLOCK_FRAMES as u64) as usize;
-        let time = pos as f64 / OUTPUT_RATE as f64;
-        let end = (pos + n as u64) as f64 / OUTPUT_RATE as f64;
-        let mut sum = vec![0f32; n * 2];
-        for r in tracks
-            .iter()
-            .filter(|r| (r.track.start as f64) < end && (r.track.end as f64) > time)
-        {
-            cache.ensure(&r.path)?;
-            let d = &cache.entries[&r.path].data;
-            let t = &r.track;
-            let envelope = ClipEnvelope::new(t, d);
-            let gain = t.clip.gain.clamp(0., 4.);
-            for (f, s) in sum.chunks_exact_mut(2).enumerate() {
-                let at = (pos + f as u64) as f64 / OUTPUT_RATE as f64;
-                if at < t.start as f64 || at >= t.end as f64 {
-                    continue;
-                }
-                let src = at - t.start as f64 + t.clip.source_in as f64;
-                let gain = gain * envelope.gain_at(at);
-                for ch in 0..2 {
-                    s[ch] += d.sample_at(src, ch) * gain;
-                }
-            }
-        }
+        mix_offline_block(
+            &mut block[..n * 2],
+            pos,
+            &tracks,
+            &mut cache,
+            Some(cancelled),
+        )?;
         pcm.clear();
-        for v in sum {
-            pcm.extend_from_slice(&(v.round().clamp(-32768., 32767.) as i16).to_le_bytes());
+        for &v in &block[..n * 2] {
+            pcm.extend_from_slice(&v.to_le_bytes());
         }
         out.write_all(&pcm)?;
         pos += n as u64;
     }
     out.flush()
+}
+const NATIVE_RATE: u32 = 22050;
+const MAX_NATIVE_WAV_BYTES: usize = 32 * 1024 * 1024;
+// 48,000 / 22,050 = 320/147 exactly; precompute 147 fractional-phase kernels.
+const NATIVE_NUM: u64 = 320;
+const NATIVE_DEN: u64 = 147;
+const NATIVE_HALF: i64 = 64;
+const NATIVE_TAPS: usize = (NATIVE_HALF * 2) as usize;
+fn native_filter() -> Vec<[f32; NATIVE_TAPS]> {
+    // Blackman-windowed sinc; cutoff 9.84 kHz leaves a transition band before
+    // the 11.025 kHz destination Nyquist. Per-phase normalization preserves DC.
+    let cutoff = 0.205f64;
+    (0..NATIVE_DEN)
+        .map(|phase| {
+            let fraction = phase as f64 / NATIVE_DEN as f64;
+            let mut taps = [0f32; NATIVE_TAPS];
+            let mut sum = 0f64;
+            for (i, w) in taps.iter_mut().enumerate() {
+                let x = (i as i64 - NATIVE_HALF + 1) as f64 - fraction;
+                let a = std::f64::consts::PI * x / NATIVE_HALF as f64;
+                let window = 0.42 + 0.5 * a.cos() + 0.08 * (2.0 * a).cos();
+                let sinc = if x.abs() < 1e-12 {
+                    2.0 * cutoff
+                } else {
+                    (2.0 * std::f64::consts::PI * cutoff * x).sin() / (std::f64::consts::PI * x)
+                };
+                let k = sinc * window;
+                *w = k as f32;
+                sum += k;
+            }
+            for w in &mut taps {
+                *w /= sum as f32;
+            }
+            taps
+        })
+        .collect()
+}
+/// Render selected, existing timeline audio to the native SDK cutscene format:
+/// standard PCM16 mono WAV at 22,050 Hz. Source files are only read, and export
+/// returns bytes for the caller's chosen destination; no game files are written.
+/// The stereo fold-down and anti-aliased resampling are bounded streaming edits;
+/// absent/trimmed/out-of-range regions remain silence (zero padding, no synthesis).
+pub fn native_cutscene_wav(
+    game: &GameRoot,
+    clips: &[AudioTrack],
+    seconds: f64,
+) -> io::Result<Vec<u8>> {
+    if !seconds.is_finite() || seconds <= 0. {
+        return Err(data_error("Invalid cutscene audio duration"));
+    }
+    let native_frames = (seconds * NATIVE_RATE as f64).round() as u64;
+    let bytes = native_frames
+        .checked_mul(2)
+        .filter(|n| *n > 0 && *n <= MAX_NATIVE_WAV_BYTES as u64 - 44)
+        .ok_or_else(|| data_error("Native cutscene WAV exceeds 32 MiB"))? as u32;
+    let input_frames = (seconds * OUTPUT_RATE as f64).round() as u64;
+    let tracks = resolve_offline_tracks(game, clips, seconds, None)?;
+    let mut out = Vec::with_capacity(44 + bytes as usize);
+    out.extend_from_slice(&wav_header(NATIVE_RATE, 1, bytes));
+    if tracks.is_empty() || input_frames == 0 {
+        out.resize(44 + bytes as usize, 0);
+        return Ok(out);
+    }
+    let filters = native_filter();
+    let mut cache = AudioCache::default();
+    // Only the current 48k mono blocks and 128-tap filter neighborhood are held in
+    // memory, regardless of movie length. Source decoder cache remains bounded.
+    let mut stereo = vec![0i16; BLOCK_FRAMES * 2];
+    let mut mono = Vec::<f32>::with_capacity(BLOCK_FRAMES + NATIVE_TAPS * 2);
+    let mut base = 0u64;
+    let mut mixed = 0u64;
+    for q in 0..native_frames {
+        let time = q * NATIVE_NUM;
+        let center = time / NATIVE_DEN;
+        let phase = (time % NATIVE_DEN) as usize;
+        let need = (center + NATIVE_HALF as u64).min(input_frames - 1);
+        while mixed <= need {
+            let keep = center.saturating_sub(NATIVE_HALF as u64);
+            let discard = keep.saturating_sub(base).min(mono.len() as u64) as usize;
+            mono.drain(..discard);
+            base += discard as u64;
+            let n = (input_frames - mixed).min(BLOCK_FRAMES as u64) as usize;
+            if n == 0 {
+                break;
+            }
+            mix_offline_block(&mut stereo[..n * 2], mixed, &tracks, &mut cache, None)?;
+            mono.extend(
+                stereo[..n * 2]
+                    .chunks_exact(2)
+                    .map(|v| (v[0] as f32 + v[1] as f32) * 0.5),
+            );
+            mixed += n as u64;
+        }
+        let first = center as i64 - NATIVE_HALF + 1;
+        let mut sample = 0f32;
+        // All out-of-range values are genuinely absent source/silence. Nothing is
+        // reconstructed beyond the authored timeline duration.
+        for (i, &w) in filters[phase].iter().enumerate() {
+            let index = first + i as i64;
+            if index >= base as i64 && (index as u64) < input_frames {
+                if let Some(&v) = mono.get((index as u64 - base) as usize) {
+                    sample += v * w;
+                }
+            }
+        }
+        out.extend_from_slice(&pcm16(sample).to_le_bytes());
+    }
+    Ok(out)
 }
 #[repr(C, align(8))]
 struct Slot {
@@ -1102,7 +1835,176 @@ mod tests {
             gain: 1.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            bus: AudioBus::Auto,
+            pan: 0.0,
+            spatial: None,
+            spatial_curve: Default::default(),
         }
+    }
+
+    #[test]
+    fn spatial_audio_distance_pan_and_exact_camera_cut() {
+        use crate::project::{CameraInterpolation, CameraKey, Project};
+        let key = |t, position, forward| CameraKey {
+            t,
+            position,
+            forward,
+            hfov_deg: 75.,
+            up: Some([0., 1., 0.]),
+            interpolation: CameraInterpolation::Linear,
+        };
+        let mut p = Project::default();
+        p.duration = 4.;
+        p.key(key(0., [0., 0., 0.], [0., 0., 1.]));
+        p.key(key(4., [0., 0., 0.], [0., 0., 1.]));
+        let other = p
+            .director
+            .create("Reverse".into(), key(0., [0., 0., 0.], [0., 0., -1.]))
+            .unwrap();
+        assert!(p.director.set_cut(2., other));
+        let mut clip = numeric_clip();
+        let old = r#"{"path":{"kind":"game","path":"sounds/test.wav"},"duration":2.0}"#;
+        let legacy: AudioClip = serde_json::from_str(old).unwrap();
+        assert!(legacy.spatial.is_none());
+        assert!(legacy.spatial_curve.is_empty());
+        assert!(!clip.set_spatial([f32::NAN, 0., 0.], 1., 10.));
+        assert!(clip.set_spatial([1., 0., 0.], 1., 10.));
+        assert!(clip.prepare_spatial(&p, 0., 4.));
+        let before = clip.spatial_curve.cursor(1.999).at(1.999);
+        let after = clip.spatial_curve.cursor(2.).at(2.);
+        assert_eq!(before, (1., 1.));
+        assert_eq!(after, (1., -1.));
+        let saved = serde_json::to_string(&clip).unwrap();
+        let rt: AudioClip = serde_json::from_str(&saved).unwrap();
+        assert_eq!(rt.spatial, clip.spatial);
+        assert!(rt.spatial_curve.is_empty());
+        assert!(!saved.contains("spatial_curve"));
+        let path = PathBuf::from("spatial-numeric-fixture");
+        let mut cache = AudioCache::default();
+        // Existing numeric PCM only; no generated source or playback.
+        cache.entries.insert(
+            path.clone(),
+            Cached {
+                used: 0,
+                data: Decoded {
+                    rate: OUTPUT_RATE,
+                    channels: 2,
+                    samples: vec![1000, 3000].repeat(OUTPUT_RATE as usize * 4),
+                },
+            },
+        );
+        clip.duration = 4.;
+        let track = ResolvedTrack {
+            track: AudioTrack {
+                clip: clip.clone(),
+                start: 0.,
+                end: 4.,
+            },
+            path,
+        };
+        let mut out = [0i16; 8];
+        mix_block(&mut out, 1., &[track.clone()], &mut cache);
+        assert_eq!(out, [0, 2000, 0, 2000, 0, 2000, 0, 2000]);
+        mix_block(&mut out, 3., &[track], &mut cache);
+        assert_eq!(out, [2000, 0, 2000, 0, 2000, 0, 2000, 0]);
+        let source = SpatialSource {
+            position: [0., 0., 5.],
+            reference_distance: 1.,
+            far_distance: 10.,
+        };
+        let (gain, pan) = source.listener(&key(0., [0., 0., 0.], [0., 0., 1.]));
+        assert!((gain - 1. / 9.).abs() < 1e-6);
+        assert_eq!(pan, 0.);
+        assert_eq!(source.listener(&key(0., [0., 0., -5.], [0., 0., 1.])).0, 0.);
+        clip.clear_spatial();
+        assert!(clip.spatial.is_none() && clip.spatial_curve.is_empty());
+    }
+    #[test]
+    fn spatial_audio_holds_prior_key_until_interpolation_cut_and_bounds_curve() {
+        use crate::project::{CameraInterpolation, CameraKey, Project};
+        let mut p = Project::default();
+        p.duration = 3600.;
+        let key = |t, position| CameraKey {
+            t,
+            position,
+            forward: [0., 0., 1.],
+            hfov_deg: 75.,
+            up: None,
+            interpolation: CameraInterpolation::Cut,
+        };
+        p.key(key(0., [0., 0., 0.]));
+        p.key(key(2., [20., 0., 0.]));
+        let mut clip = numeric_clip();
+        assert!(clip.set_spatial([0., 0., 0.], 1., 10.));
+        assert!(clip.prepare_spatial(&p, 0., 3600.));
+        assert!(clip.spatial_curve.len() <= SpatialCurve::MAX_REGULAR + 4);
+        assert_eq!(clip.spatial_curve.cursor(1.9).at(1.9), (1., 0.));
+        assert_eq!(clip.spatial_curve.cursor(2.).at(2.).0, 0.);
+        p.camera.clear();
+        assert!(!clip.prepare_spatial(&p, 0., 1.));
+        assert!(clip.spatial_curve.is_empty());
+        assert!(clip.prepare_spatial_with_fallback(&p, 0., 1., Some(&key(0., [0., 0., 0.]))));
+    }
+
+    #[test]
+    fn buses_and_pan_are_shared_non_destructive_and_legacy_unity() {
+        let mut clip = numeric_clip();
+        clip.path = AudioPath::Game("sounds/VOICES/test.wav".into());
+        assert_eq!(clip.resolved_bus(), AudioBus::Voice);
+        assert_eq!(
+            AudioBus::classify(&AudioPath::Game("sounds\\AMB\\rain.wav".into())),
+            AudioBus::Environment
+        );
+        let old = r#"{"path":{"kind":"game","path":"sounds/test.wav"},"duration":2.0,"source_in":0.0,"gain":1.0}"#;
+        let legacy: AudioClip = serde_json::from_str(old).unwrap();
+        assert_eq!((legacy.bus, legacy.pan), (AudioBus::Auto, 0.0));
+        let mut mixer: AudioMixer = serde_json::from_str("{}").unwrap();
+        assert_eq!(mixer.apply(&clip).unwrap(), clip);
+        mixer.voice.gain = 0.5;
+        mixer.master_gain = 0.5;
+        let mixed = mixer.apply(&clip).unwrap();
+        assert_eq!(mixed.gain, 0.25);
+        assert_eq!(clip.gain, 1.0);
+        mixer.music.solo = true;
+        assert!(mixer.apply(&clip).is_none());
+        mixer.voice.solo = true;
+        assert_eq!(mixer.apply(&clip).unwrap().gain, 0.25);
+        mixer.voice.mute = true;
+        assert!(mixer.apply(&clip).is_none());
+        assert_eq!(
+            serde_json::from_str::<AudioMixer>(&serde_json::to_string(&mixer).unwrap()).unwrap(),
+            mixer
+        );
+        // Numeric PCM fixture: verify that exact same sample mixer routes pan both for
+        // Wave::enqueue and write_movie_wav. No generated audio output is persisted.
+        let path = PathBuf::from("pan-numeric-fixture");
+        let mut cache = AudioCache::default();
+        cache.entries.insert(
+            path.clone(),
+            Cached {
+                used: 0,
+                data: Decoded {
+                    rate: OUTPUT_RATE,
+                    channels: 1,
+                    samples: vec![1000; 8],
+                },
+            },
+        );
+        clip.gain = 0.5;
+        clip.set_pan(-1.0);
+        let mut t = ResolvedTrack {
+            track: AudioTrack::new(clip, 0.0),
+            path,
+        };
+        let mut out = [0i16; 8];
+        mix_block(&mut out, 0.0, &[t.clone()], &mut cache);
+        assert_eq!(out, [500, 0, 500, 0, 500, 0, 500, 0]);
+        t.track.clip.set_pan(1.0);
+        mix_block(&mut out, 0.0, &[t.clone()], &mut cache);
+        assert_eq!(out, [0, 500, 0, 500, 0, 500, 0, 500]);
+        t.track.clip.set_pan(0.0);
+        mix_block(&mut out, 0.0, &[t], &mut cache);
+        assert_eq!(out, [500; 8]);
     }
 
     #[test]
@@ -1203,6 +2105,19 @@ mod tests {
         ogg.source_in = 0.5;
         wav.set_fades(0.015, 0.02);
         ogg.set_fades(0.005, 0.008);
+        wav.set_pan(-0.25);
+        ogg.set_pan(0.35);
+        let mut project = crate::project::Project::default();
+        project.key(crate::project::CameraKey {
+            t: 0.,
+            position: [0., 0., 0.],
+            forward: [0., 0., 1.],
+            hfov_deg: 75.,
+            up: None,
+            interpolation: Default::default(),
+        });
+        assert!(ogg.set_spatial([3., 0., 3.], 1., 20.));
+        assert!(ogg.prepare_spatial(&project, 0.025, 0.07));
         let tracks = [
             AudioTrack {
                 clip: wav,
@@ -1265,11 +2180,197 @@ mod tests {
         assert_eq!(export.len(), live.len());
         assert_eq!(
             export, live,
-            "Live / export sample parity must include fades, source offsets and overlap"
+            "Live / export sample parity must include fades, source offsets, pan, spatial positioning and overlap"
         );
         println!("Manual fade WAV + wrapped OGG: export/live {} stereo frames exactly equal, zero edge samples", n);
     }
 
+    #[test]
+    fn native_wav_exact_sdk_header_and_bounded_duration() {
+        let dummy = GameRoot(PathBuf::from("C:/dummy"));
+        let seconds = 4095.0 / 30.0;
+        // Check a tiny awkward duration to prove round-to-nearest rather than floor.
+        let t = 0.01235;
+        let n = (t * NATIVE_RATE as f64).round() as usize;
+        let wav = native_cutscene_wav(&dummy, &[], t).unwrap();
+        assert_eq!(wav.len(), 44 + 2 * n);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 22050);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 44100);
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(
+            u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize,
+            wav.len() - 8
+        );
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize,
+            2 * n
+        );
+        assert!(wav[44..].iter().all(|v| *v == 0));
+        assert!(((seconds * NATIVE_RATE as f64).round() as usize) * 2 + 44 < MAX_NATIVE_WAV_BYTES);
+        assert!(native_cutscene_wav(&dummy, &[], f64::INFINITY).is_err());
+        assert!(native_cutscene_wav(&dummy, &[], 10000.).is_err());
+    }
+    #[test]
+    fn native_polyphase_filter_preserves_dc_and_rejects_high_frequency() {
+        let taps = native_filter();
+        assert_eq!(taps.len(), 147);
+        for row in taps {
+            let dc: f32 = row.iter().sum();
+            assert!((dc - 1.).abs() < 1e-5);
+            // Numerical alternating-sign Nyquist coefficient test, not an audio file.
+            let nyquist: f32 = row
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| if i % 2 == 0 { v } else { -v })
+                .sum();
+            assert!(nyquist.abs() < 1e-4);
+            let response = |hz: f64| {
+                let (re, im) =
+                    row.iter()
+                        .enumerate()
+                        .fold((0.0f64, 0.0f64), |(re, im), (i, &v)| {
+                            let a = std::f64::consts::TAU * hz * i as f64 / OUTPUT_RATE as f64;
+                            (re + v as f64 * a.cos(), im + v as f64 * a.sin())
+                        });
+                re.hypot(im)
+            };
+            assert!(response(8000.0) > 0.99);
+            assert!(response(NATIVE_RATE as f64 / 2.0) < 0.0002);
+        }
+    }
+    #[test]
+    fn native_wav_from_existing_game_source_is_deterministic_and_trimmed() {
+        let Ok(game) = GameRoot::detect() else {
+            return;
+        };
+        let Ok(mut clip) = AudioClip::game(&game, "sounds/AMB/AIRPLANE.WAV") else {
+            return;
+        };
+        clip.set_pan(0.5);
+        clip.source_in = 5.0;
+        clip.set_fades(0.01, 0.01);
+        let tracks = [AudioTrack {
+            clip,
+            start: 0.03,
+            end: 0.09,
+        }];
+        let a = native_cutscene_wav(&game, &tracks, 0.15).unwrap();
+        let b = native_cutscene_wav(&game, &tracks, 0.15).unwrap();
+        assert_eq!(a, b);
+        let n = (0.15 * NATIVE_RATE as f64).round() as usize;
+        assert_eq!(a.len(), 44 + n * 2);
+        let samples: Vec<_> = a[44..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert!(samples[..NATIVE_RATE as usize / 100]
+            .iter()
+            .all(|v| *v == 0));
+        assert!(samples[(0.12 * NATIVE_RATE as f64) as usize..]
+            .iter()
+            .all(|v| *v == 0));
+        assert!(samples.iter().any(|v| *v != 0));
+    }
+
+    #[test]
+    fn cooperative_decode_cancel_is_not_cached_as_a_bad_source() {
+        use std::sync::atomic::AtomicBool;
+        let flag = AtomicBool::new(true);
+        let mut cache = AudioCache::default();
+        let p = PathBuf::from("cancelled-numeric-fixture");
+        let e = cache.ensure_cancellable(&p, Some(&flag)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        assert!(cache.failed.is_empty());
+        assert_eq!(
+            decode_cancellable(&p, Some(&flag)).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        let mut out = [0i16; 2];
+        assert_eq!(
+            mix_offline_block(&mut out, 0, &[], &mut cache, Some(&flag))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+    #[test]
+    fn preflight_reports_exact_unresolved_sources_and_uid_without_mutation() {
+        let game = GameRoot(PathBuf::from("C:/vital-missing-audio-fixture"));
+        let mut p = crate::project::Project::default();
+        let mut a = numeric_clip();
+        a.path = AudioPath::Game("sounds/VOICES/missing.wav".into());
+        let id = p.add_audio(a, "missing voice".into(), 0.);
+        let mut b = numeric_clip();
+        b.path = AudioPath::Imported(PathBuf::from("relative.wav"));
+        p.add_audio(b, "unresolved recording".into(), 0.);
+        let before = serde_json::to_string(&p).unwrap();
+        let missing = resolve_missing_audio(&game, &p.tracks);
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].track_index, id);
+        assert_eq!(missing[0].uid, p.tracks[id].rig.uid);
+        assert_eq!(missing[0].name, "missing voice");
+        assert_eq!(
+            missing[0].expected_path,
+            game.0.join("sounds/VOICES/missing.wav")
+        );
+        assert_eq!(missing[1].expected_path, PathBuf::from("relative.wav"));
+        assert_eq!(serde_json::to_string(&p).unwrap(), before);
+    }
+    #[test]
+    fn relink_preserves_authored_controls_and_reports_short_source() {
+        let mut clip = numeric_clip();
+        clip.path = AudioPath::Game("sounds/VOICES/missing.wav".into());
+        clip.gain = 0.35;
+        clip.set_pan(-0.4);
+        clip.fade_in = 0.2;
+        clip.fade_out = 0.3;
+        assert!(clip.set_spatial([2., 3., 5.], 1., 100.));
+        clip.source_in = 100000.0;
+        let before = clip.clone();
+        assert!(clip.relink_external(Path::new("relative.wav")).is_err());
+        assert_eq!(clip, before);
+        let Ok(game) = GameRoot::detect() else {
+            return;
+        };
+        let path = game.0.join("sounds/AMB/AIRPLANE.WAV");
+        if !path.is_file() {
+            return;
+        }
+        let report = clip.relink_external(&path).unwrap();
+        assert!(matches!(clip.path, AudioPath::Imported(_)));
+        assert_eq!(clip.duration, report.new_duration);
+        assert_eq!(report.old_source_in, before.source_in);
+        assert!(report.source_in_clamped());
+        assert!(clip.source_in < clip.duration && clip.source_in >= 0.0);
+        assert_eq!(
+            (
+                clip.gain,
+                clip.pan,
+                clip.fade_in,
+                clip.fade_out,
+                clip.spatial
+            ),
+            (
+                before.gain,
+                before.pan,
+                before.fade_in,
+                before.fade_out,
+                before.spatial
+            )
+        );
+        assert_eq!(clip.bus, AudioBus::Voice);
+        assert_eq!(report.preserved_auto_bus, Some(AudioBus::Voice));
+        clip.source_in = 0.0;
+        let report = clip.relink_external(&path).unwrap();
+        assert!(!report.source_in_clamped());
+        assert_eq!(clip.source_in, 0.0);
+    }
     #[test]
     fn rejects_external_and_invalid_paths() {
         let root = GameRoot(PathBuf::from("C:/dummy"));
